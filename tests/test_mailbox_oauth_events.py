@@ -1,15 +1,20 @@
 import base64
 import hashlib
+import json
+import re
 import os
 from pathlib import Path
 import secrets
 from tempfile import TemporaryDirectory
 import unittest
+from uuid import uuid4
 from urllib.parse import parse_qs, urlsplit
 
 from mcp.server.auth.provider import AuthorizationParams, AuthorizeError, TokenError
 from starlette.testclient import TestClient
 
+from adapter.journal import Journal, Link, journal_database
+from mailbox_store import Mailbox
 from mailbox_oauth import (
     CHATGPT_CLIENT,
     CHATGPT_REDIRECT,
@@ -19,6 +24,7 @@ from mailbox_oauth import (
     event_grant_live_readonly,
 )
 from oauth_server import build_app
+from notification_webhook import Webhook
 
 
 RESOURCE = "https://mailbox.example.test/mcp"
@@ -109,22 +115,35 @@ class MailboxOAuthEventGrantTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AuthorizeError):
                 await self.provider.authorize(self.client, self.params(requested))
 
-    def authorize_http(self, client, provider, scope):
+    def begin_authorize_http(self, client, scope):
         verifier = secrets.token_urlsafe(32)
         challenge = base64.urlsafe_b64encode(
             hashlib.sha256(verifier.encode()).digest()
         ).decode().rstrip("=")
-        response = client.get("/authorize", params={
+        params = {
             "response_type": "code", "client_id": CHATGPT_CLIENT,
             "redirect_uri": CHATGPT_REDIRECT, "resource": RESOURCE,
-            "code_challenge_method": "S256", "code_challenge": challenge,
-            "scope": scope, "state": "asgi-flow",
-        }, follow_redirects=False)
+            "code_challenge_method": "S256", "code_challenge": challenge, "state": "asgi-flow",
+        }
+        if scope is not None:
+            params["scope"] = scope
+        response = client.get("/authorize", params=params, follow_redirects=False)
         self.assertEqual(response.status_code, 302)
-        approval_path = urlsplit(response.headers["location"]).path
+        return urlsplit(response.headers["location"]), verifier
+
+    def authorize_http(self, client, provider, scope):
+        approval, verifier = self.begin_authorize_http(client, scope)
+        approval_path = approval.path
         self.assertTrue(approval_path.startswith("/oauth/approve/"))
         reference = approval_path.rsplit("/", 1)[1]
-        self.assertEqual(client.get(approval_path).status_code, 200)
+        screen = client.get(approval_path)
+        self.assertEqual(screen.status_code, 200)
+        for permission, label in ((SCOPE, "mailbox tools"), (EVENT_SCOPE, "report-ready notifications")):
+            self.assertEqual(label in screen.text, permission in (scope or SCOPE).split())
+        callback = client.post(approval_path, data={"action": "continue"},
+                               headers={"Origin": RESOURCE.removesuffix("/mcp")},
+                               follow_redirects=False)
+        self.assertEqual(callback.status_code, 403)
         self.assertTrue(provider.approve(reference))
         callback = client.post(approval_path, data={"action": "continue"},
                                headers={"Origin": RESOURCE.removesuffix("/mcp")},
@@ -184,6 +203,85 @@ class MailboxOAuthEventGrantTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(denied_event_response.status_code, 403)
                 self.assertIn(f'scope="{EVENT_SCOPE}"',
                               denied_event_response.headers["www-authenticate"])
+
+    async def test_fresh_bootstrap_scope_can_be_consented_and_verify_callback(self):
+        origin = RESOURCE.removesuffix("/mcp")
+        checks = []
+
+        async def resolve(_host, _port):
+            return ["1.1.1.1"]
+
+        async def receive(_url, _addresses, headers, body, _timeout, _response_limit):
+            data = json.loads(body)
+            self.assertEqual(data["type"], "verification")
+            self.assertTrue(headers["webhook-signature"].startswith("v1,"))
+            checks.append(True)
+            return 200, json.dumps({"challenge": data["challenge"]}).encode()
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            mailbox_db = root / "messages.db"
+            sid = Mailbox(mailbox_db).register("Disposable fixture")["session_id"]
+            adapter_db = journal_database(root / "adapter")
+            Journal(adapter_db).link(Link(sid, str(uuid4()), "Disposable fixture",
+                                          str(root / "fixture.sock"), str(root), False))
+            app, provider = build_app(origin, root / "oauth.db", metadata,
+                                      mailbox_db=mailbox_db, adapter_db=adapter_db)
+            app.state.events_rpc.webhook = Webhook({"connectors.api.openai.com"}, resolver=resolve, requester=receive)
+            with TestClient(app, base_url=origin) as client:
+                old = self.authorize_http(client, provider, None)
+                denied, _ = self.begin_authorize_http(client, f"{SCOPE} {EVENT_SCOPE}")
+                self.assertEqual(parse_qs(denied.query).get("error"), ["invalid_scope"])
+
+                app.state.notification_store.set_enabled(True)
+                self.assertEqual(self.authorize_http(client, provider, None)["scope"], SCOPE)
+                headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28"}
+                bootstrap = client.post("/mcp", headers={**headers, "Mcp-Method": "server/discover"},
+                                        json={"jsonrpc": "2.0", "id": 8, "method": "server/discover"})
+                self.assertEqual(bootstrap.status_code, 401)
+                wanted = re.search(r'scope="([^"]+)"', bootstrap.headers["www-authenticate"])[1]
+                self.assertEqual(wanted, f"{SCOPE} {EVENT_SCOPE}")
+                approval, _ = self.begin_authorize_http(client, wanted)
+                rejection = client.post(approval.path, data={"action": "deny"}, headers={"Origin": origin},
+                                        follow_redirects=False)
+                fields = parse_qs(urlsplit(rejection.headers["location"]).query)
+                self.assertEqual(fields.get("error"), ["access_denied"])
+                self.assertNotIn("code", fields)
+                self.assertEqual(app.state.notification_store.list_subscriptions(), [])
+
+                refresh = {"grant_type": "refresh_token", "client_id": CHATGPT_CLIENT,
+                           "resource": RESOURCE, "refresh_token": old["refresh_token"]}
+                elevated = client.post("/token", data={**refresh, "scope": wanted})
+                self.assertEqual(elevated.json().get("error"), "invalid_scope")
+                rotated = client.post("/token", data=refresh)
+                self.assertEqual(rotated.status_code, 200)
+                self.assertEqual(rotated.json()["scope"], SCOPE)
+                union = self.authorize_http(client, provider, wanted)
+                self.assertEqual(union["scope"], wanted)
+
+                request = {"jsonrpc": "2.0", "id": 9, "method": "events/subscribe", "params": {
+                    "name": "mailbox.report_ready", "arguments": {"session_id": sid},
+                    "delivery": {"mode": "webhook", "url": "https://connectors.api.openai.com/fixture",
+                                 "secret": "whsec_" + base64.b64encode(b"a" * 32).decode()},
+                    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                              "io.modelcontextprotocol/clientInfo": {"name": "fixture", "version": "1"},
+                              "io.modelcontextprotocol/clientCapabilities": {}},
+                }}
+                headers["Mcp-Method"] = "events/subscribe"
+                tools = client.post("/mcp", json=request, headers={
+                    **headers, "Authorization": "Bearer " + rotated.json()["access_token"]})
+                self.assertEqual(tools.status_code, 403)
+                self.assertEqual(tools.json()["error"], "insufficient_scope")
+                self.assertIn(f'scope="{EVENT_SCOPE}"', tools.headers["www-authenticate"])
+                self.assertEqual(checks, [])
+                allowed = client.post("/mcp", json=request,
+                                      headers={**headers, "Authorization": "Bearer " + union["access_token"]})
+                self.assertEqual(allowed.status_code, 200, allowed.json().get("error"))
+                self.assertTrue("result" in allowed.json(), "Fixture subscription was rejected.")
+                self.assertEqual(checks, [True])
+                record, = app.state.notification_store.list_subscriptions()
+                self.assertEqual(record["session_filter"], sid)
+                self.assertIsNone(record["task_filter"])
 
     async def test_disabling_events_during_consent_prevents_code_issuance(self):
         self.enabled = True

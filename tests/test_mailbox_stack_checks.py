@@ -106,6 +106,32 @@ class StackChecksTests(unittest.TestCase):
         self.assertFalse((self.root / ".mailbox_messages").exists())
         self.assertFalse((self.root / ".mailbox_oauth").exists())
 
+    def test_mailbox_probe_validates_combined_bootstrap_against_metadata(self):
+        origin = "https://mail.example.test"
+        for scope, advertised, result in (
+            ("mailbox:tools mailbox:events", ["mailbox:tools", "mailbox:events"], "ready"),
+            ("mailbox:tools mailbox:events", ["mailbox:tools"], "conflict"),
+            ("mailbox:tools mailbox:arbitrary", ["mailbox:tools", "mailbox:arbitrary"], "conflict"),
+            ("mailbox:events", ["mailbox:events"], "conflict"),
+        ):
+            with self.subTest(scope=scope, advertised=advertised):
+                challenge = (f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp", '
+                             f'scope="{scope}"')
+                responses = iter((
+                    FakeResponse(payload={"resource": origin + "/mcp",
+                                          "authorization_servers": [origin + "/"],
+                                          "scopes_supported": advertised}),
+                    FakeResponse(payload={"issuer": origin + "/", "code_challenge_methods_supported": ["S256"],
+                                          "client_id_metadata_document_supported": True,
+                                          "scopes_supported": advertised}),
+                ))
+                checks = StackChecks(
+                    self.root, expected_origin=origin,
+                    http_post=lambda *a, **k: FakeResponse(status_code=401, headers={"www-authenticate": challenge}),
+                    http_get=lambda *a, **k: next(responses),
+                )
+                self.assertEqual(checks.probe("mailbox"), result)
+
     def test_mailbox_probe_requires_protected_oauth_challenge(self):
         checks = StackChecks(
             self.root,

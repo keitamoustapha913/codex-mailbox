@@ -15,6 +15,7 @@ import httpx
 
 from adapter.rpc_client import SUPPORTED_VERSION, _validate_socket_path
 from codex_adapter import default_socket
+from mailbox_oauth import EVENT_SCOPE, SCOPE
 from oauth_server import https_origin, get_tunnel_origin
 
 
@@ -171,8 +172,11 @@ class StackChecks:
         if challenge_response.status_code != 401:
             return "conflict"
         challenge = challenge_response.headers.get("www-authenticate", "").lower()
-        if ("bearer" not in challenge or 'scope="mailbox:tools"' not in challenge
-                or "/.well-known/oauth-protected-resource/mcp" not in challenge):
+        scopes = re.findall(r'(?:^|[\s,])scope="([^"]*)"', challenge)
+        if not challenge.startswith("bearer ") or len(scopes) != 1:
+            return "conflict"
+        challenged = scopes[0].split()
+        if challenged != [SCOPE] and (len(challenged) != 2 or set(challenged) != {SCOPE, EVENT_SCOPE}):
             return "conflict"
         challenge_target = re.search(r'resource_metadata="([^"]+)"', challenge)
         if challenge_target is None:
@@ -199,6 +203,11 @@ class StackChecks:
             issuer = https_origin(authorization_metadata["issuer"])
         except (OSError, httpx.HTTPError, KeyError, TypeError, ValueError):
             return "conflict"
+        if EVENT_SCOPE in challenged:
+            for metadata in (protected_resource, authorization_metadata):
+                advertised = metadata.get("scopes_supported")
+                if not isinstance(advertised, list) or SCOPE not in advertised or EVENT_SCOPE not in advertised:
+                    return "conflict"
         issuer_url = issuer + "/"
         canonical_origin = self.expected_origin or self.current_origin()
         expected_resource_metadata = issuer + "/.well-known/oauth-protected-resource/mcp"

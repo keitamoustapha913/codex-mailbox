@@ -100,6 +100,29 @@ class MCPHTTPCompatibilityTests(unittest.TestCase):
         return self.client.post("/mcp", headers=headers,
                                 json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
 
+    def test_bootstrap_scope_changes_without_widening_operation_scopes(self):
+        old_tools = self.token(SCOPE)
+        bootstrap = (
+            ("initialize", False, {"protocolVersion": "2025-11-25", "capabilities": {},
+                                  "clientInfo": {"name": "fixture", "version": "1"}}),
+            ("server/discover", True, {}),
+        )
+        for enabled in (False, True):
+            self.app.state.notification_store.set_enabled(enabled)
+            expected = f"{SCOPE} {EVENT_SCOPE}" if enabled else SCOPE
+            for method, modern, params in bootstrap:
+                for bearer in (None, "invalid-fixture-token"):
+                    with self.subTest(enabled=enabled, method=method, bearer_present=bool(bearer)):
+                        response = self.rpc(method, params, token=bearer, modern=modern)
+                        self.assertEqual(response.status_code, 401)
+                        self.assertIn(f'scope="{expected}"', response.headers["www-authenticate"])
+                self.assertEqual(self.rpc(method, params, token=old_tools, modern=modern).status_code, 200)
+
+        for method, scope in (("tools/list", SCOPE), ("events/list", SCOPE), ("events/subscribe", EVENT_SCOPE)):
+            response = self.rpc(method)
+            self.assertEqual(response.status_code, 401)
+            self.assertIn(f'scope="{scope}"', response.headers["www-authenticate"])
+
     def test_feature_flag_controls_modern_and_legacy_discovery(self):
         tools = self.token(SCOPE)
         modern = self.rpc("server/discover", token=tools).json()["result"]["capabilities"]

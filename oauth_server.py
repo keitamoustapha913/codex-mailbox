@@ -109,7 +109,8 @@ class MailboxHTTPPolicy:
     MAX_MCP_BODY = 2 * 1024 * 1024
     MAX_FORM_BODY = 64 * 1024
     EVENT_WRITES = {"events/subscribe", "events/unsubscribe"}
-    DISCOVERY_METHODS = {"initialize", "server/discover", "events/list", "notifications/initialized"}
+    BOOTSTRAP_METHODS = {"initialize", "server/discover"}
+    DISCOVERY_METHODS = BOOTSTRAP_METHODS | {"events/list", "notifications/initialized"}
 
     def __init__(self, app, provider: MailboxOAuth, origin: str, enabled):
         self.app = app
@@ -206,10 +207,16 @@ class MailboxHTTPPolicy:
             required_scope = SCOPE
             allowed = {SCOPE}
 
+        # Guide fresh clients at discovery while preserving authorization for
+        # clients that already have a valid tool or Events grant.
+        bootstrap_scope = required_scope
+        if method in self.BOOTSTRAP_METHODS and self.enabled():
+            bootstrap_scope = f"{SCOPE} {EVENT_SCOPE}"
+
         auth_values = headers.getlist("authorization")
         token = auth_values[0][7:].strip() if len(auth_values) == 1 and auth_values[0].lower().startswith("bearer ") else ""
         if not token:
-            response = self._challenge(401, "unauthorized", required_scope)
+            response = self._challenge(401, "unauthorized", bootstrap_scope)
             await response(scope, receive, send)
             return
         try:
@@ -217,7 +224,7 @@ class MailboxHTTPPolicy:
         except Exception:
             access = None
         if access is None or access.resource != self.provider.resource:
-            response = self._challenge(401, "invalid_token", required_scope)
+            response = self._challenge(401, "invalid_token", bootstrap_scope)
             await response(scope, receive, send)
             return
         granted = set(access.scopes)
