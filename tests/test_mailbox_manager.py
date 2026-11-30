@@ -10,7 +10,7 @@ from unittest.mock import patch
 import sys
 import threading
 
-from mailbox_manager import Stack, install_launcher, normalized_origin, run
+from mailbox_manager import CommandError, Stack, install_launcher, normalized_origin, parser, run
 
 
 class Registry:
@@ -84,6 +84,183 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(checks.daemon)
         self.assertEqual(checks.reused, {"ngrok", "mailbox"})
         self.assertIn("Mailbox: ready (reused)", self.messages)
+
+    def test_selective_stop_stops_only_named_owned_components(self):
+        stack, checks = self.stack(("codex",))
+        self.registry.running.update(("ngrok", "mailbox", "adapter"))
+        stack.stop(("mailbox", "adapter"))
+        self.assertEqual(self.registry.actions, [("stop", "adapter"), ("stop", "mailbox")])
+        self.assertEqual(self.registry.running, {"ngrok"})
+        self.assertTrue(checks.daemon is False)
+        self.assertIn("codex", checks.reused)
+        self.assertIn("Codex App Server: left untouched (not selected)", self.messages)
+
+    def test_selective_stop_leaves_reused_component_running(self):
+        stack, checks = self.stack(("ngrok", "codex"))
+        self.registry.running.add("adapter")
+        stack.stop(("adapter", "mailbox"))
+        self.assertEqual(self.registry.actions, [("stop", "adapter")])
+        self.assertIn("ngrok", checks.reused)
+
+    def test_stop_cli_accepts_repeated_component_selection(self):
+        args = parser().parse_args(["stop", "--component", "mailbox", "--component", "adapter"])
+        self.assertEqual(args.component, ["mailbox", "adapter"])
+
+    def test_notifications_cli_is_explicit_and_prints_only_bounded_status(self):
+        class FakeNotificationStore:
+            migrate_seen = []
+            state = {"enabled": False, "subscriptions_active": 0, "pending": 1,
+                     "retrying": 0, "leased": 0, "delivered": 2, "failed": 0,
+                     "expired": 0, "disabled": 0}
+
+            def __init__(self, database, migrate=True):
+                self.database = database
+                self.migrate = migrate
+                type(self).migrate_seen.append(migrate)
+
+            def status(self):
+                return dict(self.state)
+
+            def set_enabled(self, value):
+                self.state["enabled"] = value
+                return dict(self.state)
+
+        output = StringIO()
+        args = parser().parse_args(["notifications", "enable"])
+        with patch.dict(sys.modules, {"notification_store": type(sys)("notification_store")}):
+            sys.modules["notification_store"].NotificationStore = FakeNotificationStore
+            with redirect_stdout(output):
+                from mailbox_manager import notification_command
+                notification_command(args, self.root)
+        self.assertTrue(FakeNotificationStore.state["enabled"])
+        self.assertEqual(FakeNotificationStore.migrate_seen, [True])
+        self.assertIn("Report-ready notifications enabled", output.getvalue())
+        self.assertIn("Stored active, unexpired subscriptions: 0", output.getvalue())
+        self.assertNotIn("token", output.getvalue().lower())
+
+    def test_notification_status_on_missing_database_does_not_create_state(self):
+        class FakeNotificationStore:
+            migrate_seen = None
+
+            def __init__(self, database, migrate=True):
+                self.database = database
+                type(self).migrate_seen = migrate
+
+            def status(self):
+                self.database_was_missing = not self.database.exists()
+                return {"enabled": False, "subscriptions_active": 0}
+
+        output = StringIO()
+        args = parser().parse_args(["notifications", "status"])
+        fake_module = type(sys)("notification_store")
+        fake_module.NotificationStore = FakeNotificationStore
+        with patch.dict(sys.modules, {"notification_store": fake_module}), redirect_stdout(output):
+            from mailbox_manager import notification_command
+            notification_command(args, self.root)
+        self.assertFalse((self.root / ".mailbox_messages").exists())
+        self.assertIn("Notifications: disabled", output.getvalue())
+        self.assertFalse(FakeNotificationStore.migrate_seen)
+
+    def test_notification_enable_requires_initialized_mailbox(self):
+        class FakeNotificationStore:
+            def __init__(self, database, migrate=True):
+                pass
+
+            def set_enabled(self, value):
+                raise ValueError("Mailbox database is not initialized.")
+
+        fake_module = type(sys)("notification_store")
+        fake_module.NotificationStore = FakeNotificationStore
+        args = parser().parse_args(["notifications", "enable"])
+        with patch.dict(sys.modules, {"notification_store": fake_module}):
+            from mailbox_manager import notification_command
+            with self.assertRaisesRegex(CommandError, "Start the mailbox once"):
+                notification_command(args, self.root)
+
+    def test_notification_disable_is_explicit_and_warns_inflight_may_finish(self):
+        class FakeNotificationStore:
+            state = {"enabled": True, "subscriptions_active": 1}
+
+            def __init__(self, database, migrate=True):
+                pass
+
+            def set_enabled(self, value):
+                self.state["enabled"] = value
+                if not value:
+                    self.state["subscriptions_active"] = 0
+                return dict(self.state)
+
+        output = StringIO()
+        fake_module = type(sys)("notification_store")
+        fake_module.NotificationStore = FakeNotificationStore
+        args = parser().parse_args(["notifications", "disable"])
+        with patch.dict(sys.modules, {"notification_store": fake_module}), redirect_stdout(output):
+            from mailbox_manager import notification_command
+            notification_command(args, self.root)
+        self.assertFalse(FakeNotificationStore.state["enabled"])
+        self.assertIn("An in-flight callback may finish", output.getvalue())
+        self.assertIn("Notifications: disabled", output.getvalue())
+
+    def test_notification_session_status_requires_link_and_reports_only_count(self):
+        class FakeNotificationStore:
+            def __init__(self, database, migrate=True):
+                pass
+
+            def status(self):
+                return {"enabled": True, "subscriptions_active": 1}
+
+            def list_subscriptions(self):
+                return [{"active": True, "principal": "b" * 32}]
+
+            def active_subscription_count(self, session_id, *, authorized_principals=None):
+                self.session_id = session_id
+                self.authorized_principals = authorized_principals
+                return 1 if "b" * 32 in authorized_principals else 0
+
+        links_module = type(sys)("mailbox_session_metadata")
+        links_module.read_bindings = lambda _path: {"a" * 32: {}}
+        store_module = type(sys)("notification_store")
+        store_module.NotificationStore = FakeNotificationStore
+        oauth_module = type(sys)("mailbox_oauth")
+        oauth_module.event_grant_live_readonly = lambda db, resource, principal, *, enabled: (
+            db == self.root / ".mailbox_oauth" / "mailbox.db"
+            and resource == "https://mailbox.example.test/mcp"
+            and principal == "b" * 32 and enabled
+        )
+        runtime = self.root / ".mailbox_runtime"
+        runtime.mkdir(mode=0o700)
+        origin_file = runtime / "ngrok-origin"
+        origin_file.write_text("https://mailbox.example.test\n")
+        origin_file.chmod(0o600)
+        output = StringIO()
+        args = parser().parse_args(["notifications", "status", "--session", "a" * 32])
+        with patch.dict(sys.modules, {"mailbox_session_metadata": links_module,
+                                      "notification_store": store_module,
+                                      "mailbox_oauth": oauth_module}), redirect_stdout(output):
+            from mailbox_manager import notification_command
+            notification_command(args, self.root)
+        self.assertIn("Eligible active subscriptions covering selected linked session: 1", output.getvalue())
+        self.assertNotIn("callback", output.getvalue().lower())
+
+    def test_notification_session_status_rejects_unlinked_id_without_echoing_it(self):
+        class FakeNotificationStore:
+            def __init__(self, database, migrate=True):
+                pass
+
+            def status(self):
+                return {"enabled": False}
+
+        links_module = type(sys)("mailbox_session_metadata")
+        links_module.read_bindings = lambda _path: {}
+        store_module = type(sys)("notification_store")
+        store_module.NotificationStore = FakeNotificationStore
+        args = parser().parse_args(["notifications", "status", "--session", "a" * 32])
+        with patch.dict(sys.modules, {"mailbox_session_metadata": links_module,
+                                      "notification_store": store_module}):
+            from mailbox_manager import notification_command
+            with self.assertRaisesRegex(CommandError, "not explicitly linked") as raised:
+                notification_command(args, self.root)
+        self.assertNotIn("a" * 32, str(raised.exception))
 
     def test_setup_reinstalls_idempotently_and_reuses_services(self):
         target = self.root / "bin" / "codex-mailbox"

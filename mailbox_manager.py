@@ -182,9 +182,13 @@ class Stack:
             raise
         self.output("Ready. Complete ChatGPT OAuth in your browser when connecting a new plugin.")
 
-    def stop(self):
+    def stop(self, components=None):
         errors = []
+        selected = set(SERVICES if components is None else components)
         for name in reversed(SERVICES):
+            if name not in selected:
+                self.output(f"{LABELS[name]}: left untouched (not selected)")
+                continue
             if name != "codex" and self.registry.owned(name):
                 if self.registry.stop(name):
                     self.output(f"{LABELS[name]}: stopped (owned)")
@@ -275,7 +279,9 @@ def parser():
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--ngrok-origin", help="The existing assigned HTTPS origin if the tunnel is offline and unpinned")
     commands.add_parser("install", help="Install only the launcher, without starting anything")
-    commands.add_parser("stop", help="Stop only services started by this CLI")
+    stop = commands.add_parser("stop", help="Stop only services started by this CLI")
+    stop.add_argument("--component", choices=("ngrok", "mailbox", "adapter"), action="append",
+                      help="Stop only this identity-checked owned component; may be repeated")
     commands.add_parser("list", help="Show linked sessions and the adapter's last known health")
     commands.add_parser("status", help="Check service readiness and task counts without changing the stack")
     commands.add_parser("help", help="Show this help")
@@ -293,7 +299,84 @@ def parser():
     unlink = commands.add_parser("unlink", help="Remove a link and stop new submissions, preserving history")
     unlink.add_argument("--session", dest="session_id", help="Linked mailbox session ID or exact name")
     unlink.add_argument("--yes", action="store_true", help="Confirm a scripted unlink")
+    notifications = commands.add_parser("notifications", help="Manage optional report-ready notifications")
+    notification_commands = notifications.add_subparsers(dest="notification_command", required=True)
+    notification_commands.add_parser("enable", help="Explicitly opt in to report-ready event delivery")
+    notification_commands.add_parser("disable", help="Disable event delivery, subscriptions, and queued deliveries")
+    notification_status = notification_commands.add_parser(
+        "status", help="Show notification setting and bounded delivery counts",
+    )
+    notification_status.add_argument("--session", help="Count verified active subscriptions covering this linked session ID")
     return cli
+
+
+def notification_command(args, root=ROOT):
+    """Change or inspect notification state using the local-only SQLite store."""
+    from notification_store import NotificationStore
+
+    database = root / ".mailbox_messages" / "messages.db"
+    store = NotificationStore(database, migrate=args.notification_command != "status")
+    if args.notification_command == "enable":
+        try:
+            state = store.set_enabled(True)
+        except ValueError as error:
+            if str(error) == "Mailbox database is not initialized.":
+                raise CommandError("Start the mailbox once before changing notification settings.") from None
+            raise
+        print("Report-ready notifications enabled. Existing work was not replayed; Work subscriptions require separate authorization.")
+    elif args.notification_command == "disable":
+        try:
+            state = store.set_enabled(False)
+        except ValueError as error:
+            if str(error) == "Mailbox database is not initialized.":
+                raise CommandError("Start the mailbox once before changing notification settings.") from None
+            raise
+        print("Report-ready notifications disabled. Subscriptions and queued work were deactivated; subscribe again in Work after re-enabling. An in-flight callback may finish.")
+    else:
+        state = store.status()
+    enabled = bool(state.get("enabled", False))
+    counts = state.get("counts", state)
+    print(f"Notifications: {'enabled' if enabled else 'disabled'}")
+    print("Deliveries: " + ", ".join(
+        f"{name} {int(counts.get(name, 0))}"
+        for name in ("pending", "retrying", "leased", "delivered", "failed", "expired", "disabled")
+    ))
+    print(f"Completion intents waiting: {int(state.get('intents_pending', 0))}")
+    print(f"Notification bookkeeping errors or capacity drops: {int(state.get('dropped', 0))}")
+    if args.notification_command == "status" and args.session:
+        if not re.fullmatch(r"[0-9a-f]{32}", args.session):
+            raise CommandError("Supply a valid linked session ID.")
+        from mailbox_session_metadata import read_bindings
+
+        bindings = read_bindings(root / ".mailbox_adapter" / "adapter.db")
+        if bindings is None:
+            raise CommandError("The local link registry is unavailable; no session coverage was reported.")
+        if args.session not in bindings:
+            raise CommandError("That session is not explicitly linked.")
+        origin = load_origin(root / ".mailbox_runtime")
+        if origin is None:
+            print("Eligible subscription coverage: unavailable (the pinned resource is unavailable).")
+        else:
+            from mailbox_oauth import event_grant_live_readonly
+
+            authorized_principals = set()
+            if enabled:
+                for subscription in store.list_subscriptions():
+                    if not subscription.get("active"):
+                        continue
+                    principal = subscription.get("principal")
+                    if event_grant_live_readonly(
+                        root / ".mailbox_oauth" / "mailbox.db", origin + "/mcp", principal,
+                        enabled=True,
+                    ):
+                        authorized_principals.add(principal)
+            count = (store.active_subscription_count(
+                args.session, authorized_principals=authorized_principals,
+            ) if enabled else 0)
+            print(f"Eligible active subscriptions covering selected linked session: {int(count)}")
+    else:
+        print(f"Stored active, unexpired subscriptions: {int(state.get('subscriptions_active', 0))}")
+    print("ChatGPT authorization for event subscriptions is separate.")
 
 
 def session_command(args):
@@ -327,6 +410,9 @@ def run(args):
             return
     if args.command in ("link", "unlink"):
         session_command(args)
+        return
+    if args.command == "notifications":
+        notification_command(args)
         return
 
     from mailbox_processes import ProcessRegistry
@@ -371,7 +457,7 @@ def run(args):
             display_links(links, adapter_state == "ready")
         return
     if args.command == "stop" and not RUNTIME.exists():
-        stack.stop()
+        stack.stop(args.component)
         return
     try:
         with registry.locked():
@@ -383,7 +469,7 @@ def run(args):
             elif args.command == "restart":
                 stack.restart(args.ngrok_origin)
             else:
-                stack.stop()
+                stack.stop(args.component)
     except StackCheckError as error:
         raise CommandError(str(error)) from None
 

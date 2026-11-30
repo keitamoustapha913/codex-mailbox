@@ -15,6 +15,7 @@ from adapter.recovery import pages
 from adapter.rpc_client import RpcClient, RpcError, verify_cli_version
 from adapter.service import AdapterService, LockBusy, ServiceControl
 from mailbox_store import Mailbox, MailboxError, mailbox_database, require_id
+from notification_store import NotificationStore
 
 ROOT = Path(__file__).resolve().parent
 STATE_DIRECTORY = ROOT / ".mailbox_adapter"
@@ -149,6 +150,12 @@ async def run(args):
                 if saved and saved["status"] in ("completed", "failed", "interrupted"):
                     journal.update(saved["task_id"], state=saved["status"], recovery_state=None)
             journal.unlink(args.session_id)
+            try:
+                NotificationStore(database, migrate=False).cancel_session(args.session_id)
+            except (OSError, sqlite3.Error, ValueError):
+                raise MailboxError(
+                    "The link is removed. Retry unlink before re-linking to clear queued notifications."
+                ) from None
         return {"unlinked": args.session_id}
     if args.command == "review":
         return review_dispatch(args, mailbox, journal, control)

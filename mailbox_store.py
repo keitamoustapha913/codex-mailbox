@@ -10,6 +10,8 @@ import sqlite3
 import stat
 from uuid import uuid4
 
+from notification_store import ensure_schema as ensure_notification_schema
+
 STATE_DIRECTORY = Path(__file__).resolve().parent / ".mailbox_messages"
 MAX_MESSAGE_BYTES = 256 * 1024
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
@@ -96,6 +98,8 @@ class Mailbox:
             db.execute("CREATE INDEX IF NOT EXISTS tasks_queue ON tasks(session_id, status, created_at)")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_legacy_prompt ON tasks(session_id, prompt_digest) WHERE request_id IS NULL")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_request_id ON tasks(session_id, request_id) WHERE request_id IS NOT NULL")
+            # Additive tables preserve compatibility with older mailbox binaries.
+            ensure_notification_schema(db)
 
     @staticmethod
     def _create_tasks_table(db: sqlite3.Connection, name: str) -> None:
@@ -162,6 +166,8 @@ class Mailbox:
             )
             if result.rowcount != 1:
                 raise MailboxError("Session is not registered.")
+            from notification_store import NotificationStore
+            NotificationStore.cancel_session_in_transaction(db, session_id)
         return {"session_id": session_id, "registered": False}
 
     def unregister_if_idle(self, session_id: str) -> dict[str, str | bool]:
@@ -186,6 +192,8 @@ class Mailbox:
                     "UPDATE sessions SET registered = 0, updated_at = ? WHERE session_id = ?",
                     (timestamp(), session_id),
                 )
+            from notification_store import NotificationStore
+            NotificationStore.cancel_session_in_transaction(db, session_id)
         return {"session_id": session_id, "registered": False}
 
     def send_prompt(self, session_id: str, prompt: str, request_id: str | None = None) -> dict[str, str | bool]:
@@ -424,6 +432,36 @@ class Mailbox:
                    RETURNING task_id, session_id, status, report, created_at, updated_at""",
                 (status, report, timestamp(), session_id, task_id),
             ).fetchone()
+            if status == "completed":
+                # Capture a durable, audience-bounded intent in the same commit as the
+                # report. Event/outbox materialization can then be retried after a crash.
+                intent_task_id = None
+                db.execute("SAVEPOINT notification_intent")
+                try:
+                    from notification_store import NotificationStore
+                    intent_task_id = NotificationStore.capture_completion_intent(
+                        db, task_id=task_id, session_id=session_id, completed_at=row["updated_at"]
+                    )
+                    db.execute("RELEASE SAVEPOINT notification_intent")
+                except Exception:
+                    db.execute("ROLLBACK TO SAVEPOINT notification_intent")
+                    db.execute("RELEASE SAVEPOINT notification_intent")
+                    try:
+                        db.execute("UPDATE notification_settings SET dropped = dropped + 1, updated_at = ? WHERE singleton = 1", (timestamp(),))
+                    except sqlite3.Error:
+                        pass
+                if intent_task_id is not None:
+                    db.execute("SAVEPOINT notification_materialize")
+                    try:
+                        NotificationStore.materialize_completion_intent(db, intent_task_id)
+                        db.execute("RELEASE SAVEPOINT notification_materialize")
+                    except Exception:
+                        db.execute("ROLLBACK TO SAVEPOINT notification_materialize")
+                        db.execute("RELEASE SAVEPOINT notification_materialize")
+                        try:
+                            db.execute("UPDATE notification_settings SET dropped = dropped + 1, updated_at = ? WHERE singleton = 1", (timestamp(),))
+                        except sqlite3.Error:
+                            pass
         return dict(row)
 
     @staticmethod

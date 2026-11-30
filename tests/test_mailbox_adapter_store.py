@@ -1,4 +1,5 @@
 from pathlib import Path
+import asyncio
 import sqlite3
 import os
 import stat
@@ -9,7 +10,8 @@ import unittest
 
 from mailbox_store import Mailbox, MailboxError
 from mailbox_tools import register_tools
-from mcp.server.fastmcp import FastMCP
+from mcp import types
+from mcp.server.lowlevel import Server
 
 
 class MailboxAdapterStoreTests(unittest.TestCase):
@@ -38,11 +40,12 @@ class MailboxAdapterStoreTests(unittest.TestCase):
         self.assertEqual(retry, {"task_id": first["task_id"], "duplicate": True})
 
     def test_mcp_send_prompt_exposes_optional_request_id_and_preserves_scope(self):
-        server = FastMCP("test")
+        server = Server("test")
         register_tools(server, self.mailbox, "mailbox:access")
-        tool = server._tool_manager._tools["send_prompt"]
-        self.assertEqual(tool.parameters["properties"]["request_id"]["anyOf"][0]["type"], "string")
-        self.assertNotIn("request_id", tool.parameters["required"])
+        result = asyncio.run(server.get_request_handler("tools/list").handler(None, types.PaginatedRequestParams()))
+        tool = next(tool for tool in result.tools if tool.name == "send_prompt")
+        self.assertEqual(tool.input_schema["properties"]["request_id"]["anyOf"][0]["type"], "string")
+        self.assertNotIn("request_id", tool.input_schema["required"])
         self.assertEqual(tool.meta["securitySchemes"][0]["scopes"], ["mailbox:access"])
 
     def test_adapter_claim_is_durable_and_human_claim_cannot_be_reclaimed(self):

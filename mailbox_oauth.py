@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import time
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.auth.provider import (
@@ -29,6 +30,7 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json"
 CHATGPT_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
 SCOPE = "mailbox:tools"
+EVENT_SCOPE = "mailbox:events"
 OWNER = "mailbox-owner"
 APPROVAL_TTL = 300
 CODE_TTL = 90
@@ -50,6 +52,45 @@ def digest(value: str) -> str:
     return sha256(value.encode()).hexdigest()
 
 
+def _event_grant_live(db: sqlite3.Connection, principal: str, resource: str, now: int) -> bool:
+    if not isinstance(principal, str) or not re.fullmatch(r"[a-f0-9]{32}", principal):
+        return False
+    rows = db.execute(
+        """SELECT scopes FROM credentials WHERE family = ? AND kind = 'refresh'
+           AND client_id = ? AND resource = ? AND consumed = 0 AND expires > ?""",
+        (principal, CHATGPT_CLIENT, resource, now),
+    ).fetchall()
+    return any(EVENT_SCOPE in item["scopes"].split() for item in rows)
+
+
+def event_grant_live_readonly(database: Path, resource: str, principal: str, *, enabled: bool, now: int | None = None) -> bool:
+    """Check one event grant without creating, migrating, or writing OAuth state."""
+    if not enabled or not isinstance(resource, str):
+        return False
+    try:
+        parts = urlsplit(resource)
+    except ValueError:
+        return False
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+            or parts.password is not None or parts.path != "/mcp" or parts.query or parts.fragment):
+        return False
+    path = Path(database)
+    try:
+        directory = path.parent.lstat()
+        info = path.lstat()
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+                or stat.S_IMODE(directory.st_mode) != 0o700
+                or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            return False
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only = ON")
+            return _event_grant_live(db, principal, resource, int(time.time()) if now is None else now)
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return False
+
+
 async def load_chatgpt_metadata() -> dict:
     async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
         response = await client.get(CHATGPT_CLIENT)
@@ -58,10 +99,19 @@ async def load_chatgpt_metadata() -> dict:
 
 
 class MailboxOAuth:
-    def __init__(self, database: Path, resource: str, load_metadata: MetadataLoader):
+    def __init__(
+        self,
+        database: Path,
+        resource: str,
+        load_metadata: MetadataLoader,
+        events_enabled: Callable[[], bool] | None = None,
+        on_event_revoked: Callable[[str], None] | None = None,
+    ):
         self.database = database
         self.resource = resource
         self.load_metadata = load_metadata
+        self.events_enabled = events_enabled or (lambda: False)
+        self.on_event_revoked = on_event_revoked
         self.client: OAuthClientInformationFull | None = None
         self.client_cache_until = 0.0
         fd = os.open(database, os.O_CREAT | os.O_NOFOLLOW | os.O_RDONLY, 0o600)
@@ -97,7 +147,13 @@ class MailboxOAuth:
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         if client_id != CHATGPT_CLIENT:
             return None
-        if self.client is not None and time.monotonic() < self.client_cache_until:
+        # MCP's AuthorizationHandler validates requested scopes against the
+        # registered CIMD client before calling authorize(). Advertise Events
+        # only while locally enabled; authorize() still enforces the same
+        # allowlist and explicit approval for each new grant.
+        client_scope = f"{SCOPE} {EVENT_SCOPE}" if self._events_enabled() else SCOPE
+        if (self.client is not None and self.client.scope == client_scope
+                and time.monotonic() < self.client_cache_until):
             return self.client
         try:
             document = await self.load_metadata()
@@ -118,7 +174,7 @@ class MailboxOAuth:
             client_id=CHATGPT_CLIENT,
             redirect_uris=[CHATGPT_REDIRECT],
             token_endpoint_auth_method="none",
-            scope=SCOPE,
+            scope=client_scope,
         )
         self.client_cache_until = time.monotonic() + 300
         return self.client
@@ -129,6 +185,16 @@ class MailboxOAuth:
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         if params.resource != self.resource:
             raise AuthorizeError("invalid_request", "The mailbox resource is required")
+        scopes = params.scopes or [SCOPE]
+        allowed_scopes = {SCOPE}
+        if self._events_enabled():
+            allowed_scopes.add(EVENT_SCOPE)
+        if (
+            not scopes
+            or len(scopes) != len(set(scopes))
+            or not set(scopes).issubset(allowed_scopes)
+        ):
+            raise AuthorizeError("invalid_scope", "The requested mailbox permissions are unavailable")
         if not TOKEN_PATTERN.fullmatch(params.code_challenge):
             raise AuthorizeError("invalid_request", "A valid S256 challenge is required")
         key = secrets.token_urlsafe(32)
@@ -154,6 +220,35 @@ class MailboxOAuth:
                 (reference, digest(key), int(time.time())),
             ).fetchone()
         return row is not None
+
+    def approval_scopes(self, reference: str) -> tuple[str, ...] | None:
+        """Return allowlisted scopes for a live, not-yet-approved local request.
+
+        This intentionally omits the browser key, state, redirect URI, and any
+        authorization code. Unknown or malformed stored scope sets fail closed.
+        """
+        if not REFERENCE_PATTERN.fullmatch(reference):
+            return None
+        try:
+            with self.connect() as db:
+                row = db.execute(
+                    """SELECT params FROM approvals WHERE reference = ? AND expires > ?
+                       AND approved = 0 AND NOT EXISTS (
+                           SELECT 1 FROM approval_results WHERE key = approvals.key
+                       )""",
+                    (reference, int(time.time())),
+                ).fetchone()
+            if row is None:
+                return None
+            params = AuthorizationParams.model_validate_json(row["params"])
+            scopes = params.scopes or [SCOPE]
+            if (not scopes or len(scopes) != len(set(scopes))
+                    or not set(scopes).issubset({SCOPE, EVENT_SCOPE})
+                    or (EVENT_SCOPE in scopes and not self._events_enabled())):
+                return None
+            return tuple(scope for scope in (SCOPE, EVENT_SCOPE) if scope in scopes)
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            return None
 
     def approve(self, reference: str) -> bool:
         if not REFERENCE_PATTERN.fullmatch(reference):
@@ -191,6 +286,8 @@ class MailboxOAuth:
             params = AuthorizationParams.model_validate_json(row["params"])
             if params.resource != self.resource:
                 return ApprovalResult("unavailable")
+            if EVENT_SCOPE in (params.scopes or []) and not self._events_enabled():
+                return ApprovalResult("unavailable")
             if row["finished"]:
                 if row["family"] is None and not approve:
                     return ApprovalResult("denied", params.state)
@@ -226,6 +323,54 @@ class MailboxOAuth:
             (digest(value), kind, CHATGPT_CLIENT, self.resource, " ".join(scopes), expires, family, params),
         )
 
+    def _events_enabled(self) -> bool:
+        try:
+            return self.events_enabled() is True
+        except Exception:
+            return False
+
+    def _notify_event_revoked(self, principal: str | None) -> None:
+        if principal is None or self.on_event_revoked is None:
+            return
+        try:
+            self.on_event_revoked(principal)
+        except Exception:
+            # Notification cleanup must never turn a committed OAuth revocation
+            # into an apparent failure. Delivery independently rechecks liveness.
+            return
+
+    def event_principal(self, token: str) -> str | None:
+        """Return the revocable grant family for a valid event-scoped access token.
+
+        The value is an internal opaque family identifier, not an OAuth token or
+        client-supplied identity. It is stable across refresh rotation and becomes
+        unusable when the grant is revoked, expires, loses event scope, or the
+        local event feature is disabled.
+        """
+        if not isinstance(token, str) or not self._events_enabled():
+            return None
+        try:
+            row = self.lookup(token, "access")
+        except (OSError, sqlite3.Error):
+            return None
+        if row is None or EVENT_SCOPE not in row["scopes"].split():
+            return None
+        return row["family"]
+
+    def event_grant_live(self, principal: str) -> bool:
+        """Fail closed unless an event-scoped grant family has a live refresh token."""
+        if (
+            not self._events_enabled()
+            or not isinstance(principal, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", principal)
+        ):
+            return False
+        try:
+            with self.connect() as db:
+                return _event_grant_live(db, principal, self.resource, int(time.time()))
+        except (OSError, sqlite3.Error):
+            return False
+
     def lookup(self, value: str, kind: str) -> sqlite3.Row | None:
         if not TOKEN_PATTERN.fullmatch(value):
             return None
@@ -250,15 +395,24 @@ class MailboxOAuth:
 
     async def exchange_authorization_code(self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode) -> OAuthToken:
         now = int(time.time())
+        invalid_grant = None
         with self.connect() as db:
             row = db.execute(
                 """DELETE FROM credentials WHERE key = ? AND kind = 'code' AND expires > ?
-                   AND client_id = ? AND resource = ? RETURNING family""",
+                   AND client_id = ? AND resource = ? RETURNING family, scopes""",
                 (digest(authorization_code.code), now, client.client_id, self.resource),
             ).fetchone()
             if row is None:
-                raise TokenError("invalid_grant", "Authorization code expired or was already used")
-            return self.issue(db, authorization_code.scopes, row["family"], now, now + GRANT_TTL)
+                invalid_grant = "Authorization code expired or was already used"
+            else:
+                granted_scopes = row["scopes"].split()
+                if set(authorization_code.scopes) != set(granted_scopes):
+                    invalid_grant = "Authorization code permissions do not match"
+                elif EVENT_SCOPE in granted_scopes and not self._events_enabled():
+                    invalid_grant = "Event authorization is disabled"
+                else:
+                    return self.issue(db, granted_scopes, row["family"], now, now + GRANT_TTL)
+        raise TokenError("invalid_grant", invalid_grant or "Authorization code expired or was already used")
 
     def issue(self, db: sqlite3.Connection, scopes: list[str], family: str, now: int, deadline: int) -> OAuthToken:
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -277,20 +431,36 @@ class MailboxOAuth:
     async def exchange_refresh_token(self, client: OAuthClientInformationFull,
                                      refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
         now = int(time.time())
+        invalid_scope = False
+        event_revoked = None
+        issued = None
         with self.connect() as db:
             # Acquire the write lock before reading the current state so simultaneous exchanges cannot both succeed.
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                """SELECT family, expires, consumed FROM credentials WHERE key = ? AND kind = 'refresh'
+                """SELECT family, expires, consumed, scopes FROM credentials WHERE key = ? AND kind = 'refresh'
                    AND expires > ? AND client_id = ? AND resource = ?""",
                 (digest(refresh_token.token), now, client.client_id, self.resource),
             ).fetchone()
             if row is not None and row["consumed"]:
+                if EVENT_SCOPE in row["scopes"].split():
+                    event_revoked = row["family"]
                 db.execute("DELETE FROM credentials WHERE family = ?", (row["family"],))
             elif row is not None:
-                db.execute("UPDATE credentials SET consumed = 1 WHERE key = ?", (digest(refresh_token.token),))
-                db.execute("DELETE FROM credentials WHERE family = ? AND kind = 'access'", (row["family"],))
-                return self.issue(db, scopes, row["family"], now, row["expires"])
+                granted_scopes = set(row["scopes"].split())
+                if not set(scopes).issubset(granted_scopes):
+                    invalid_scope = True
+                else:
+                    if EVENT_SCOPE in granted_scopes and EVENT_SCOPE not in scopes:
+                        event_revoked = row["family"]
+                    db.execute("UPDATE credentials SET consumed = 1 WHERE key = ?", (digest(refresh_token.token),))
+                    db.execute("DELETE FROM credentials WHERE family = ? AND kind = 'access'", (row["family"],))
+                    issued = self.issue(db, scopes, row["family"], now, row["expires"])
+        self._notify_event_revoked(event_revoked)
+        if issued is not None:
+            return issued
+        if invalid_scope:
+            raise TokenError("invalid_scope", "Refresh cannot add unapproved permissions")
         raise TokenError("invalid_grant", "Refresh token expired or was already used")
 
     async def verify_token(self, token: str) -> AccessToken | None:
@@ -304,10 +474,38 @@ class MailboxOAuth:
         return await self.verify_token(token)
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        event_revoked = None
         with self.connect() as db:
-            db.execute(
-                """DELETE FROM credentials WHERE family = (
-                    SELECT family FROM credentials WHERE key = ? AND client_id = ? AND resource = ?
-                )""",
+            row = db.execute(
+                """SELECT family FROM credentials WHERE key = ? AND client_id = ? AND resource = ?""",
                 (digest(token.token), token.client_id, self.resource),
-            )
+            ).fetchone()
+            if row is not None:
+                family = row["family"]
+                event_rows = db.execute(
+                    """SELECT scopes FROM credentials WHERE family = ? AND client_id = ? AND resource = ?""",
+                    (family, token.client_id, self.resource),
+                ).fetchall()
+                if any(EVENT_SCOPE in item["scopes"].split() for item in event_rows):
+                    event_revoked = family
+                db.execute("DELETE FROM credentials WHERE family = ?", (family,))
+        # Hook runs only after SQLite has committed the credential deletion.
+        self._notify_event_revoked(event_revoked)
+
+    def revoke_all(self) -> int:
+        """Revoke every grant and pending authorization, then cancel event families.
+
+        Returns only the number of event grant families affected. The family IDs
+        stay internal and are passed to the optional cleanup hook after commit.
+        """
+        event_families: set[str] = set()
+        with self.connect() as db:
+            rows = db.execute("SELECT family, scopes FROM credentials").fetchall()
+            event_families = {
+                row["family"] for row in rows if EVENT_SCOPE in row["scopes"].split()
+            }
+            db.execute("DELETE FROM approvals")
+            db.execute("DELETE FROM credentials")
+        for family in event_families:
+            self._notify_event_revoked(family)
+        return len(event_families)

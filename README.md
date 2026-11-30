@@ -65,6 +65,14 @@ Leave an independently managed process with its owner or stop it using its
 original controls after current work has been collected. Use the local
 `uv run --locked codex_adapter.py review TASK_ID` command for uncertain dispatch.
 
+## Optional Work notifications
+
+Report-ready notifications are off by default. `codex-mailbox notifications
+status` shows local readiness without printing subscription credentials. The
+existing pull tools continue to work independently. Review the [Phase 6C
+owner runbook](docs/phase-6c-notifications.md) for deployment, separate OAuth
+consent, a one-event Work trial and rollback before enabling notifications.
+
 ## Connect ChatGPT OAuth
 
 1. Run `codex-mailbox setup` or confirm `codex-mailbox status` reports the

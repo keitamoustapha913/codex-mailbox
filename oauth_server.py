@@ -1,6 +1,8 @@
 """OAuth-protected Codex Mailbox and local owner commands."""
 
 import argparse
+import getpass
+import json
 import logging
 import os
 from pathlib import Path
@@ -8,18 +10,22 @@ import re
 import sqlite3
 import stat
 from urllib.parse import parse_qs, urlsplit
+from contextvars import ContextVar
+from contextlib import asynccontextmanager
 
 import httpx
 from mcp.server.auth.handlers.authorize import AuthorizationHandler
 from mcp.server.auth.handlers.token import TokenHandler
 from mcp.server.auth.middleware.client_auth import AuthenticationError, ClientAuthenticator
 from mcp.server.auth.provider import construct_redirect_uri
-from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import MCPError
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
+from starlette.routing import Route
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 import uvicorn
 
@@ -32,10 +38,15 @@ from mailbox_oauth import (
     MetadataLoader,
     SCOPE,
     load_chatgpt_metadata,
+    EVENT_SCOPE,
 )
 from mailbox_store import STATE_DIRECTORY as MESSAGE_STATE_DIRECTORY, Mailbox, mailbox_database
-from mailbox_session_metadata import ADAPTER_STATE_DIRECTORY
+from mailbox_session_metadata import ADAPTER_STATE_DIRECTORY, read_bindings
 from mailbox_tools import register_tools
+from notification_store import NotificationStore
+from notification_webhook import Webhook
+from notification_rpc import EventsRPC, EventError
+from notification_delivery import NotificationDispatcher
 
 BIND = "127.0.0.1"
 PORT = 30333
@@ -52,6 +63,7 @@ FORM_HEADERS = {
     ),
     "X-Content-Type-Options": "nosniff",
 }
+current_principal: ContextVar[str | None] = ContextVar("mailbox_oauth_principal", default=None)
 
 
 def https_origin(value: str) -> str:
@@ -81,61 +93,280 @@ def invalid_request(error: str = "invalid_request", status: int = 400) -> JSONRe
     return JSONResponse({"error": error}, status_code=status, headers=NO_STORE)
 
 
+def _permission_labels(scopes) -> str:
+    if not isinstance(scopes, (tuple, list)) or not scopes or len(scopes) != len(set(scopes)):
+        return "unrecognized mailbox permissions"
+    labels = {SCOPE: "mailbox tools (sessions, prompts, task status, and reports)",
+              EVENT_SCOPE: "report-ready notifications"}
+    if set(scopes) - set(labels):
+        return "unrecognized mailbox permissions"
+    return " and ".join(labels[scope] for scope in (SCOPE, EVENT_SCOPE) if scope in scopes)
+
+
 class MailboxHTTPPolicy:
-    def __init__(self, app):
+    """Authenticate each MCP operation against its least-privilege OAuth scope."""
+
+    MAX_MCP_BODY = 2 * 1024 * 1024
+    MAX_FORM_BODY = 64 * 1024
+    EVENT_WRITES = {"events/subscribe", "events/unsubscribe"}
+    DISCOVERY_METHODS = {"initialize", "server/discover", "events/list", "notifications/initialized"}
+
+    def __init__(self, app, provider: MailboxOAuth, origin: str, enabled):
         self.app = app
-        self.limited = RequestBodyLimitMiddleware(app, max_body_size=64 * 1024)
+        self.provider = provider
+        self.origin = origin
+        self.enabled = enabled
+
+    def _challenge(self, status: int, error: str, scope: str) -> JSONResponse:
+        metadata = self.origin + "/.well-known/oauth-protected-resource/mcp"
+        challenge = f'Bearer resource_metadata="{metadata}", scope="{scope}"'
+        if error != "unauthorized":
+            challenge += f', error="{error}"'
+        return JSONResponse({"error": error}, status_code=status, headers={
+            **NO_STORE, "WWW-Authenticate": challenge,
+        })
 
     async def __call__(self, scope, receive, send):
-        async def send_challenge(message):
+        path = scope.get("path", "")
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if path != "/mcp":
+            if scope.get("method") != "POST" or not (
+                path in {"/token", "/revoke"} or path.startswith("/oauth/approve/")
+            ):
+                await self.app(scope, receive, send)
+                return
+            maximum = self.MAX_FORM_BODY
+        else:
+            maximum = self.MAX_MCP_BODY
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > maximum:
+                response = JSONResponse({"error": "request_too_large"}, status_code=413, headers=NO_STORE)
+                await response(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        if path != "/mcp":
+            delivered = False
+
+            async def replay_form():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay_form, send)
+            return
+
+        request_headers = Request(scope).headers
+        origins = request_headers.getlist("origin")
+        if len(origins) > 1 or (origins and origins[0] != self.origin):
+            response = JSONResponse({"error": "origin_not_allowed"}, status_code=403, headers=NO_STORE)
+            await response(scope, receive, send)
+            return
+
+        try:
+            document = json.loads(body) if body else {}
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError):
+            document = {}
+        body_method = document.get("method") if isinstance(document, dict) else None
+        headers = request_headers
+        method_values = headers.getlist("mcp-method")
+        if len(method_values) > 1:
+            response = JSONResponse({"error": {"code": -32020, "message": "Duplicate MCP method header"}},
+                                    status_code=400, headers=NO_STORE)
+            await response(scope, receive, send)
+            return
+        header_method = method_values[0] if method_values else None
+        if header_method and body_method and header_method != body_method:
+            response = JSONResponse({"error": {"code": -32020, "message": "MCP method header mismatch"}},
+                                    status_code=400, headers=NO_STORE)
+            await response(scope, receive, send)
+            return
+        method = header_method or body_method
+        if not isinstance(method, str):
+            method = ""
+        if method in self.EVENT_WRITES:
+            required_scope = EVENT_SCOPE
+            allowed = {EVENT_SCOPE}
+        elif method in self.DISCOVERY_METHODS:
+            required_scope = SCOPE
+            allowed = {SCOPE, EVENT_SCOPE}
+        else:
+            required_scope = SCOPE
+            allowed = {SCOPE}
+
+        auth_values = headers.getlist("authorization")
+        token = auth_values[0][7:].strip() if len(auth_values) == 1 and auth_values[0].lower().startswith("bearer ") else ""
+        if not token:
+            response = self._challenge(401, "unauthorized", required_scope)
+            await response(scope, receive, send)
+            return
+        try:
+            access = await self.provider.verify_token(token)
+        except Exception:
+            access = None
+        if access is None or access.resource != self.provider.resource:
+            response = self._challenge(401, "invalid_token", required_scope)
+            await response(scope, receive, send)
+            return
+        granted = set(access.scopes)
+        principal = None
+        if method in self.EVENT_WRITES:
+            principal = self.provider.event_principal(token)
+            if principal is None:
+                if EVENT_SCOPE not in granted:
+                    response = self._challenge(403, "insufficient_scope", EVENT_SCOPE)
+                    await response(scope, receive, send)
+                    return
+                if not self.enabled():
+                    response = JSONResponse({"error": "events_disabled"}, status_code=404, headers=NO_STORE)
+                    await response(scope, receive, send)
+                    return
+                response = self._challenge(401, "invalid_token", EVENT_SCOPE)
+                await response(scope, receive, send)
+                return
+        elif not (granted & allowed):
+            response = self._challenge(403, "insufficient_scope", required_scope)
+            await response(scope, receive, send)
+            return
+
+        delivered = False
+
+        async def replay_body():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        async def send_private(message):
             if message["type"] == "http.response.start":
-                headers = MutableHeaders(scope=message)
-                if "www-authenticate" in headers:
-                    headers["www-authenticate"] += f', scope="{SCOPE}"'
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
             await send(message)
 
-        path = scope.get("path", "")
-        if path == "/mcp":
-            await self.app(scope, receive, send_challenge)
-        elif scope.get("method") == "POST" and (
-            path in ("/token", "/revoke") or path.startswith("/oauth/approve/")
-        ):
-            await self.limited(scope, receive, send)
-        else:
-            await self.app(scope, receive, send)
+        marker = current_principal.set(principal)
+        try:
+            await self.app(scope, replay_body, send_private)
+        finally:
+            current_principal.reset(marker)
 
 
 def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = load_chatgpt_metadata,
-              *, mailbox_db: Path | None = None, adapter_db: Path | None = None):
+              *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
+              notification_store: NotificationStore | None = None, events_rpc: EventsRPC | None = None):
     origin = https_origin(origin)
     issuer = origin + "/"
     resource = origin + "/mcp"
     mailbox_db = mailbox_db if mailbox_db is not None else database.with_name("messages.db")
     if mailbox_db.resolve() == database.resolve():
         raise ValueError("OAuth credentials and mailbox messages require separate databases.")
-    provider = MailboxOAuth(database, resource, metadata_loader)
+    mailbox = Mailbox(mailbox_db)
+    notification_store = notification_store or NotificationStore(mailbox_db)
+
+    def enabled() -> bool:
+        try:
+            return notification_store.status().get("enabled") is True
+        except Exception:
+            return False
+
+    def cancel_event_family(principal: str) -> None:
+        try:
+            notification_store.cancel_principal(principal)
+        except Exception:
+            # Revocation remains committed; dispatch rechecks grant liveness.
+            return
+
+    provider = MailboxOAuth(database, resource, metadata_loader, events_enabled=enabled,
+                            on_event_revoked=cancel_event_family)
     client_auth = ClientAuthenticator(provider)
     authorize_handler = AuthorizationHandler(provider)
     token_handler = TokenHandler(provider, client_auth)
-    mcp = FastMCP(
-        "Codex Mailbox",
-        host=BIND,
-        port=PORT,
-        streamable_http_path="/mcp",
-        stateless_http=True,
-        json_response=True,
-        token_verifier=provider,
-        auth=AuthSettings(issuer_url=issuer, resource_server_url=resource,
-                          required_scopes=[SCOPE], validate_token_resource=True),
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=[urlsplit(origin).netloc, f"{BIND}:*"],
-            allowed_origins=[origin],
-        ),
-    )
-    register_tools(mcp, Mailbox(mailbox_db), SCOPE, adapter_db)
+    mcp = Server("Codex Mailbox", version="0.1.0")
+    register_tools(mcp, mailbox, SCOPE, adapter_db)
+    webhook = Webhook({"connectors.api.openai.com"})
+    eligible_sessions = lambda _principal: _eligible_linked_sessions(mailbox, adapter_db)
 
-    @mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
+    def authorize_subscription(_principal: str, session_filter: str | None,
+                               task_filter: str | None) -> bool:
+        eligible = eligible_sessions("")
+        if not eligible or (session_filter is not None and session_filter not in eligible):
+            return False
+        if task_filter is None:
+            return True
+        try:
+            task = mailbox.get_status(task_filter)
+        except Exception:
+            return False
+        return (task["session_id"] in eligible
+                and (session_filter is None or session_filter == task["session_id"])
+                and task["status"] not in {"completed", "failed", "interrupted"})
+
+    events_rpc = events_rpc or EventsRPC(
+        notification_store, webhook, provider,
+        authorize_subscription=authorize_subscription,
+        eligible_sessions=eligible_sessions,
+    )
+
+    class EventParams(types.RequestParams):
+        model_config = {"extra": "allow"}
+
+    def event_params(params):
+        return params.model_dump(by_alias=True, exclude={"meta"}, exclude_unset=True)
+
+    async def list_events(_context, params):
+        if not enabled():
+            raise MCPError(code=-32601, message="Method not found")
+        try:
+            return await events_rpc.list_events(current_principal.get() or "", event_params(params))
+        except EventError as error:
+            raise MCPError(code=error.code, message=error.message, data=error.data) from None
+
+    async def subscribe(_context, params):
+        if not enabled():
+            raise MCPError(code=-32601, message="Method not found")
+        try:
+            return await events_rpc.subscribe(current_principal.get() or "", event_params(params))
+        except EventError as error:
+            raise MCPError(code=error.code, message=error.message, data=error.data) from None
+
+    async def unsubscribe(_context, params):
+        if not enabled():
+            raise MCPError(code=-32601, message="Method not found")
+        try:
+            return await events_rpc.unsubscribe(current_principal.get() or "", event_params(params))
+        except EventError as error:
+            raise MCPError(code=error.code, message=error.message, data=error.data) from None
+
+    for method, handler in (("events/list", list_events), ("events/subscribe", subscribe),
+                            ("events/unsubscribe", unsubscribe)):
+        mcp.add_request_handler(method, EventParams, handler)
+
+    async def advertise_events(context, proceed):
+        result = await proceed(context)
+        if context.method not in {"initialize", "server/discover"} or not enabled():
+            return result
+        data = result.model_dump(by_alias=True, mode="json", exclude_none=True) if hasattr(result, "model_dump") else result
+        if not isinstance(data, dict):
+            return result
+        capabilities = data.get("capabilities")
+        if isinstance(capabilities, dict):
+            capabilities["events"] = {}
+            capabilities.setdefault("extensions", {})["io.modelcontextprotocol/events"] = {}
+        return data
+
+    mcp.middleware.append(advertise_events)
+
     async def authorization_metadata(request: Request) -> Response:
         return JSONResponse({
             "issuer": issuer,
@@ -149,10 +380,9 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
             "revocation_endpoint_auth_methods_supported": ["none"],
             "authorization_response_iss_parameter_supported": True,
             "client_id_metadata_document_supported": True,
-            "scopes_supported": [SCOPE],
+            "scopes_supported": [SCOPE, EVENT_SCOPE] if enabled() else [SCOPE],
         })
 
-    @mcp.custom_route("/authorize", methods=["GET"])
     async def authorize(request: Request) -> Response:
         params = request.query_params
         if any(len(params.getlist(field)) != 1 for field in params):
@@ -182,18 +412,18 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
         result.headers.update(NO_STORE)
         return result
 
-    @mcp.custom_route("/oauth/approve/{reference}", methods=["GET", "POST"])
     async def owner_consent(request: Request) -> Response:
         reference = request.path_params["reference"]
         key = request.cookies.get(COOKIE, "")
         unavailable = "This approval request is missing or expired. Start a new connection in ChatGPT."
         if request.method == "GET":
-            if not provider.approval_available(reference, key):
+            scopes = provider.approval_scopes(reference)
+            if scopes is None or not provider.approval_available(reference, key):
                 return Response(unavailable, status_code=404, headers=FORM_HEADERS)
-            # The storage layer accepts only hexadecimal references.
+            labels = _permission_labels(scopes)
             return HTMLResponse(f"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><title>Authorize Codex Mailbox</title>
-<main><h1>Authorize Codex Mailbox</h1><p>ChatGPT is requesting permission to list registered sessions, submit prompts, read task status and reports, and use ping and echo.</p>
+<main><h1>Authorize Codex Mailbox</h1><p>ChatGPT is requesting: {labels}</p>
 <p>On the mailbox host, run <code>uv run server.py approve</code> and enter this request reference:</p>
 <p><strong>{reference}</strong></p>
 <form method="post"><button name="action" value="continue">Continue</button>
@@ -232,7 +462,6 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
             return None
         return form
 
-    @mcp.custom_route("/token", methods=["POST"])
     async def token(request: Request) -> Response:
         form = await public_client_form(request)
         if form is None:
@@ -250,7 +479,6 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
             return invalid_request("invalid_client", 401)
         return result
 
-    @mcp.custom_route("/revoke", methods=["POST"])
     async def revoke(request: Request) -> Response:
         form = await public_client_form(request)
         if form is None or not isinstance(value := form.get("token"), str) or not value:
@@ -264,11 +492,64 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
             await provider.revoke_token(found)
         return Response(status_code=200, headers=NO_STORE)
 
-    app = mcp.streamable_http_app()
+    async def protected_resource_metadata(request: Request) -> Response:
+        return JSONResponse({
+            "resource": resource,
+            "authorization_servers": [issuer],
+            "scopes_supported": [SCOPE, EVENT_SCOPE] if enabled() else [SCOPE],
+            "bearer_methods_supported": ["header"],
+        })
+
+    routes = [
+        Route("/.well-known/oauth-authorization-server", authorization_metadata, methods=["GET"]),
+        Route("/.well-known/oauth-protected-resource/mcp", protected_resource_metadata, methods=["GET"]),
+        Route("/authorize", authorize, methods=["GET"]),
+        Route("/oauth/approve/{reference}", owner_consent, methods=["GET", "POST"]),
+        Route("/token", token, methods=["POST"]),
+        Route("/revoke", revoke, methods=["POST"]),
+    ]
+    app = mcp.streamable_http_app(
+        streamable_http_path="/mcp", json_response=True, stateless_http=True, host=BIND,
+        max_request_body_size=MailboxHTTPPolicy.MAX_MCP_BODY,
+        custom_starlette_routes=routes,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[urlsplit(origin).netloc, f"{BIND}:*"],
+            allowed_origins=[origin],
+        ),
+    )
     app.router.redirect_slashes = False
-    app.add_middleware(MailboxHTTPPolicy)
+    app.add_middleware(MailboxHTTPPolicy, provider=provider, origin=origin, enabled=enabled)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[BIND, urlsplit(origin).hostname])
+    app.state.notification_store = notification_store
+    app.state.events_rpc = events_rpc
+    app.state.notification_webhook = webhook
+    dispatcher = NotificationDispatcher(notification_store, provider, webhook,
+                                        eligible_sessions=eligible_sessions)
+    app.state.notification_dispatcher = dispatcher
+    underlying_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def app_lifespan(application):
+        async with underlying_lifespan(application) as state:
+            await dispatcher.start()
+            try:
+                yield state
+            finally:
+                await dispatcher.stop()
+
+    app.router.lifespan_context = app_lifespan
     return app, provider
+
+
+def _eligible_linked_sessions(mailbox: Mailbox, adapter_db: Path | None) -> set[str]:
+    if adapter_db is None:
+        return set()
+    bindings = read_bindings(adapter_db)
+    if bindings is None:
+        return set()
+    registered = {row["session_id"] for row in mailbox.list_sessions()}
+    return registered & set(bindings)
 
 
 def private_database(directory: Path) -> Path:
@@ -301,20 +582,41 @@ def main() -> None:
             app, provider = build_app(origin, database, mailbox_db=mailbox_database(args.mailbox_state_dir),
                                       adapter_db=args.adapter_state_dir / "adapter.db")
         else:
-            provider = MailboxOAuth(database, origin + "/mcp", load_chatgpt_metadata)
+            messages_db = mailbox_database(args.mailbox_state_dir)
+            notification_store = NotificationStore(messages_db) if messages_db.exists() else None
+
+            def enabled() -> bool:
+                try:
+                    return notification_store is not None and notification_store.status().get("enabled") is True
+                except Exception:
+                    return False
+
+            def cancel_event_family(principal: str) -> None:
+                try:
+                    if notification_store is not None:
+                        notification_store.cancel_principal(principal)
+                except Exception:
+                    return
+
+            provider = MailboxOAuth(database, origin + "/mcp", load_chatgpt_metadata,
+                                    events_enabled=enabled, on_event_revoked=cancel_event_family)
     except (OSError, ValueError, sqlite3.Error, httpx.HTTPError) as error:
         raise SystemExit(f"Mailbox setup failed ({type(error).__name__}).") from None
 
     if args.command == "approve":
-        reference = input("Approval request reference: ").strip()
+        reference = getpass.getpass("Approval request reference: ").strip()
+        scopes = provider.approval_scopes(reference)
+        if scopes is None:
+            raise SystemExit("No matching unexpired request awaits approval.")
+        print(f"Requested permission: {_permission_labels(scopes)}")
+        if EVENT_SCOPE in scopes and input("Grant report-ready notification permission? Type YES to approve: ") != "YES":
+            raise SystemExit("Request was not approved.")
         if not provider.approve(reference):
             raise SystemExit("No matching unexpired request awaits approval.")
         print("Request approved. Return to the browser and continue.")
         return
     if args.command == "revoke-all":
-        with provider.connect() as db:
-            db.execute("DELETE FROM approvals")
-            db.execute("DELETE FROM credentials")
+        provider.revoke_all()
         print("Revoked all mailbox OAuth grants and pending approvals.")
         return
 
