@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+.mailbox_secret
+.env
+*.db
+*.db-wal
+*.db-shm
+
+.mailbox_oauth/
+
+.mailbox_messages/
+
+.mailbox_adapter/
+
+.mailbox_runtime/
+
+/protocol/codex-0.172.0/

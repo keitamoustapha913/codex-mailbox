@@ -49,7 +49,7 @@ codex-mailbox logs --lines 20
 
 `unlink` asks for confirmation, stops submissions to that mailbox session,
 and preserves its tasks, reports, and Codex thread. It refuses a link with
-unfinished adapter work. For scripts, use `unlink --session ID_OR_EXACT_NAME --yes`.
+pending or unfinished mailbox tasks. For scripts, use `unlink --session ID_OR_EXACT_NAME --yes`.
 The standalone adapter CLI retains its original unlink behavior for manual
 mailbox workflows.
 
@@ -67,9 +67,11 @@ original controls after current work has been collected. Use the local
 
 ## Connect ChatGPT OAuth
 
-1. In the project directory, run `uv run --locked server.py`. Keep the ngrok
-   tunnel forwarding to `127.0.0.1:30333`.
-2. Get the public MCP URL. This command prints only the public endpoint.
+1. Run `codex-mailbox setup` or confirm `codex-mailbox status` reports the
+   mailbox and ngrok are ready. For a manually managed installation, keep the
+   server and its existing tunnel forwarding to `127.0.0.1:30333`.
+2. Copy the public MCP URL shown by `setup`, or use this command from the
+   project directory to print only the public endpoint.
 
    ```bash
    uv run --locked python -c 'from oauth_server import get_tunnel_origin; print(get_tunnel_origin() + "/mcp")'
@@ -93,6 +95,44 @@ and unredeemed. For a missing or expired request, start a fresh authorization
 from ChatGPT.
 
 The mailbox applies the existing `mailbox:tools` OAuth scope to all six tools.
+
+### Session metadata
+
+`list_sessions()` still returns `session_id`, `name`, and `created_at` for each
+registered mailbox session. For an explicit owner-approved Codex link, it adds
+the absolute `working_directory`, last observed `codex_thread_name`, and
+adapter `connection_state`. An unlinked registration remains visible with
+`link_state: unlinked` and `unknown` for its checkout and connection fields.
+The authenticated response shares these local names and paths with ChatGPT.
+
+Git fields include `repository_name`, `repository_root`, `repository_common_dir`,
+`worktree_name`, `worktree_path`, and `worktree_kind` (`main`, `linked`,
+`non_git`, or `unknown`). `current_checkout_branch` and `current_checkout_head`
+describe the checkout at `checkout_observed_at`. A detached checkout has
+`current_checkout_head: detached` and no known branch. These are current
+checkout details with no inference about the thread's historical branch.
+Missing Git, an unavailable checkout, or a probe timeout leaves the affected
+fields `unknown`. The separate `thread_name_observed_at` and
+`connection_observed_at` fields timestamp the adapter's last observations.
+A connection observation older than 45 seconds is `stale`.
+
+`codex-mailbox list` also shows the Codex name, worktree, and current checkout
+for each link. The MCP listing accepts no paths and reads no prompts, reports,
+or remote URLs. A manually configured `server.py --adapter-state-dir DIR` can
+read the same private directory used by the adapter's `--state-dir DIR`.
+
+After upgrading, restart the mailbox server to load the enriched response and
+restart the adapter to populate names for existing links. Wait for in-flight
+reports to be collected first. For the original manually managed stack, stop
+the mailbox with Ctrl+C in its own terminal, then run
+`uv run --locked server.py serve` from the project with the same existing
+settings. Run `uv run --locked codex_adapter.py stop`, then
+`uv run --locked codex_adapter.py start` in its local terminal. Keep ngrok and
+the shared Codex App Server running. The adapter creates the metadata table
+on startup and retains links, tasks, reports, and OAuth grants. Run
+`codex-mailbox status`, then call `list_sessions()` again in ChatGPT. The tool
+name and string-valued response schema are unchanged. Refresh the ChatGPT
+tools only if the client still shows the old tool description or results.
 It stores credential digests in a private SQLite database under `.mailbox_oauth/`. Access
 tokens last up to 15 minutes. Refresh tokens rotate within a 30-day grant.
 The local owner can revoke every grant and pending approval with
