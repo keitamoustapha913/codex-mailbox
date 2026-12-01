@@ -1,5 +1,7 @@
+import errno
 import json
 import os
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -98,6 +100,31 @@ class ProvenanceTests(unittest.TestCase):
         self.path.chmod(0o664)
         with self.assertRaisesRegex(EvidenceError, "group- or other-writable"):
             self.verify()
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "requires POSIX ACL xattrs")
+    def test_named_acl_writer_is_rejected_via_the_effective_write_mask(self):
+        self.source()
+        other_uid = 65534 if os.getuid() != 65534 else 65533
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, permissions, identifier)
+            for tag, permissions, identifier in (
+                (1, 6, 0xFFFFFFFF),      # owner
+                (2, 6, other_uid),       # named user
+                (4, 4, 0xFFFFFFFF),      # owning group
+                (16, 6, 0xFFFFFFFF),     # effective ACL mask
+                (32, 4, 0xFFFFFFFF),     # other
+            )
+        )
+        try:
+            os.setxattr(self.path, "system.posix_acl_access", acl)
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL):
+                raise
+            self.skipTest("test filesystem or UID namespace cannot represent the named ACL")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o664)
+        with self.assertRaises(provenance.EvidenceError) as failure:
+            self.verify()
+        self.assertEqual(failure.exception.reason, "saved_rollout_trust_rejected")
 
     def test_hard_link_is_rejected(self):
         self.source()

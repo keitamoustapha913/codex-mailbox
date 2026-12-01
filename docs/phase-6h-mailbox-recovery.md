@@ -32,6 +32,28 @@ or an accepted but now missing queue entry yields a recovery-required
 reason and never authorizes resubmission. An explicit RPC rejection
 is still handled as rejected and does not by itself authorize a retry.
 
+## Automatic capture diagnostics
+
+The adapter records a fixed reason code in its private dispatch journal when
+strict final evidence fails. The local adapter `review TASK_ID` command
+without a decision flag reads the journal entry.
+
+| Reason | Meaning |
+| --- | --- |
+| `saved_rollout_trust_rejected` | Path, ownership, write permission, or link count failed a strict check. |
+| `saved_rollout_unstable` | Verification detected a rewrite, replacement, truncation, or inconsistent capture. |
+| `saved_history_invalid` | Required source data was unavailable, malformed, incomplete, or above the source size bound. |
+| `saved_completion_unavailable` | The exact turn did not have a persisted completed record. |
+| `saved_final_correlation_mismatch` | The saved history and protocol disagreed on thread, turn completion, or assistant item identity or text. |
+| `saved_final_missing_or_ambiguous` | The completed history did not identify one eligible assistant message matching the saved completion text. |
+| `history_scan_limit` | Protocol history exceeded its bounded pagination limit. |
+
+Older `missing_or_ambiguous_final` rows used one reason for all of these
+failures. A repeated final-evidence rejection preserves the first reason
+already recorded for that task. Owner-attested evidence digests bind this
+field. All reason codes still require the same correlation and explicit
+authorization checks for manual recovery.
+
 ## Owner-attested recovery with clients connected
 
 Use the local `restore-report --owner-attested` option for an exact historical

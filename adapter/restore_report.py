@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from mailbox_store import Mailbox, MailboxError, require_id, require_message
-from .dispatcher import CREDENTIAL_MARKERS, read_binding
+from .dispatcher import CREDENTIAL_MARKERS, FINAL_EVIDENCE_REASONS, read_binding
 from .journal import Journal, Link
 from .provenance import EvidenceError, attested_final, saved_final
 from .recovery import HistoryLimit, final_items, find_user_items, pages, read_turn
@@ -76,7 +76,7 @@ def load_state(message_db, journal_db, task_id):
             raise MailboxError("The exact adapter-owned recovery state did not verify.")
         reason = dispatch["recovery_state"]
         if dispatch["state"] == "recovery_required" and reason not in {
-            "missing_or_ambiguous_final", "history_scan_limit", "accepted_queue_missing_from_history",
+            *FINAL_EVIDENCE_REASONS, "accepted_queue_missing_from_history",
             "no_matching_queue_or_history", "final_report_rejected", CHECKPOINT,
         }:
             raise MailboxError("The journal requires a different recovery investigation.")

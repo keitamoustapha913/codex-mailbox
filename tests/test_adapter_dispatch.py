@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from adapter import provenance
 from adapter.dispatcher import Attachment, Dispatcher
 from adapter.journal import Journal, Link, journal_database
 from adapter.service import AdapterService, ServiceControl
@@ -176,6 +178,73 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mailbox.get_report(task)["report"], "Original assistant message")
         self.assertEqual(self.server.sent, 1)
 
+    async def test_writable_rollouts_have_a_durable_trust_rejection(self):
+        for tool_count in (2, 3):
+            with self.subTest(tool_count=tool_count):
+                link, server = self.create_link("Synthetic incident")
+                task = self.enqueue(link)
+                await self.dispatcher.cycle(link, server)
+                turn = server.start(task)
+                for index in range(tool_count):
+                    label = f"tool-{index}"
+                    server.save("response_item", type="function_call_output", call_id=label)
+                    server.items.append({"turnId": turn, "item": {
+                        "type": "agentMessage", "id": label, "phase": "final_answer",
+                        "text": "Untrusted tool output",
+                    }})
+                server.finish(turn, "completed", "Original report")
+                server.rollout.chmod(0o664)
+                with server.rollout.open("ab"):
+                    self.assertEqual(await self.dispatcher.cycle(link, server), "recovery_required")
+                reopened = Journal(self.journal.path)
+                self.assertEqual(reopened.get(task)["recovery_state"], "saved_rollout_trust_rejected")
+                self.assertIsNone(reopened.get(task)["final_item_id"])
+                self.assertFalse(self.mailbox.get_report(task)["ready"])
+                self.assertEqual(server.sent, 1)
+                with self.mailbox.connect() as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM notification_completion_intents").fetchone()[0], 0)
+
+    async def test_retry_preserves_the_legacy_recovery_reason_bound_to_approval(self):
+        task = self.enqueue(self.link)
+        await self.dispatcher.cycle(self.link, self.server)
+        turn = self.server.start(task)
+        self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "running")
+        self.server.finish(turn, "completed", "Original report")
+        self.server.rollout.chmod(0o664)
+        self.mailbox.adapter_update(self.link.session_id, task, "recovery_required")
+        self.journal.update(task, state="recovery_required", recovery_state="missing_or_ambiguous_final")
+        self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "recovery_required")
+        self.assertEqual(self.journal.get(task)["recovery_state"], "missing_or_ambiguous_final")
+
+    async def test_malformed_rollout_persists_a_reason_without_source_content(self):
+        task = self.enqueue(self.link)
+        await self.dispatcher.cycle(self.link, self.server)
+        turn = self.server.start(task)
+        self.server.finish(turn, "completed", "Original report")
+        with self.server.rollout.open("ab") as stream:
+            stream.write(b"PRIVATE-fixture-parser-input\n")
+        self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "recovery_required")
+        self.assertEqual(self.journal.get(task)["recovery_state"], "saved_history_invalid")
+
+    async def test_unstable_rollout_is_distinct_from_missing_assistant(self):
+        task = self.enqueue(self.link)
+        await self.dispatcher.cycle(self.link, self.server)
+        turn = self.server.start(task)
+        self.server.finish(turn, "completed", "Original report")
+        real_parser = provenance._completed_message
+
+        def parse_and_rewrite(*args):
+            result = real_parser(*args)
+            path = self.server.rollout
+            info = path.stat()
+            path.write_bytes(path.read_bytes().replace(b"Original", b"Replaced"))
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            return result
+
+        with patch.object(provenance, "_completed_message", side_effect=parse_and_rewrite):
+            self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "recovery_required")
+        self.assertEqual(self.journal.get(task)["recovery_state"], "saved_rollout_unstable")
+
     async def test_lost_ack_recovered_across_adapter_reopen_without_resending(self):
         task = self.enqueue(self.link)
         self.server.disconnect = "after_write"
@@ -264,4 +333,5 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(self.dispatcher.cycle(self.link, self.server), self.dispatcher.cycle(other, other_server))
         self.assertEqual(self.mailbox.get_status(task)["status"], "recovery_required")
         self.assertFalse(self.mailbox.get_report(task)["ready"])
+        self.assertEqual(self.journal.get(task)["recovery_state"], "saved_final_missing_or_ambiguous")
         self.assertEqual(self.mailbox.get_report(other_task)["report"], "Independent result")

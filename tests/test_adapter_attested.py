@@ -104,6 +104,16 @@ class AttestedRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatcher.cycle(self.link, self.server)
         self.assertEqual(self.mailbox.get_status(followup)["status"], "queued")
 
+    async def test_attestation_can_review_a_new_trust_rejection(self):
+        self.journal.update(self.task, recovery_state="saved_rollout_trust_rejected")
+        draft = await self.approved()
+        self.assertEqual(draft["result"], "dry_run")
+        self.assertEqual(draft["owner_attested_capture"]["precondition"]["recovery_reason"],
+                         "saved_rollout_trust_rejected")
+        self.assertEqual((await restore(self.args))["result"], "completed")
+        self.assertEqual(self.mailbox.get_report(self.task)["report"], self.report)
+        self.assert_no_events()
+
     async def test_stale_digest_and_conflicting_report_are_refused(self):
         await self.approved()
         self.journal.update(self.task, recovery_state="final_report_rejected")

@@ -4,10 +4,11 @@ import asyncio
 import re
 
 from mailbox_store import MailboxError
-from .provenance import EvidenceError, saved_final
+from .provenance import EvidenceError, EvidenceReason, saved_final
 from .recovery import HistoryLimit, ObservedTask, final_items, find_user_items, queue_entries, read_turn
 from .rpc_client import RpcError
 
+FINAL_EVIDENCE_REASONS = {*EvidenceReason, "history_scan_limit", "missing_or_ambiguous_final"}
 TERMINAL = {"completed", "failed", "interrupted"}
 BLOCKED_THREAD_STATES = {"notLoaded", "systemError"}
 CREDENTIAL_MARKERS = re.compile(
@@ -206,11 +207,13 @@ class Dispatcher:
         try:
             persisted = await read_turn(client, link.thread_id, turn["id"], None)
             if persisted is None:
-                raise EvidenceError("Completed turn is not yet visible in saved history.")
+                return self.final_review_required(link, task, EvidenceReason.COMPLETION_UNAVAILABLE)
             finals = await final_items(client, link.thread_id, turn["id"], observed)
             item = await asyncio.to_thread(saved_final, rollout, link.thread_id, persisted, finals)
-        except (EvidenceError, HistoryLimit):
-            return self.review_required(link, task, "missing_or_ambiguous_final")
+        except EvidenceError as exc:
+            return self.final_review_required(link, task, exc.reason)
+        except HistoryLimit:
+            return self.final_review_required(link, task, "history_scan_limit")
         if self.journal.get(task_id)["final_item_id"] not in (None, item["id"]):
             return self.review_required(link, task, "conflicting_final_identity")
         if CREDENTIAL_MARKERS.search(item["text"]):
@@ -223,6 +226,13 @@ class Dispatcher:
             return self.review_required(link, task, "final_report_rejected")
         self.journal.update(task_id, state="completed", recovery_state=None)
         return "completed"
+
+    def final_review_required(self, link, task, reason):
+        dispatch = self.journal.get(task["task_id"])
+        if dispatch["state"] == "recovery_required" and dispatch["recovery_state"] in FINAL_EVIDENCE_REASONS:
+            # Existing owner-attested approvals bind this field. Preserve the first final-evidence rejection.
+            reason = dispatch["recovery_state"]
+        return self.review_required(link, task, reason)
 
     def review_required(self, link, task, reason):
         task_id = task["task_id"]
