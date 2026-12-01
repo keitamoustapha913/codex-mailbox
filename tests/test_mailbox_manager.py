@@ -209,7 +209,7 @@ class ManagerTests(unittest.TestCase):
             def status(self):
                 return {"enabled": True, "subscriptions_active": 1}
 
-            def list_subscriptions(self):
+            def list_subscriptions(self, *, include_principal=False):
                 return [{"active": True, "principal": "b" * 32}]
 
             def active_subscription_count(self, session_id, *, authorized_principals=None):
@@ -222,6 +222,8 @@ class ManagerTests(unittest.TestCase):
         store_module = type(sys)("notification_store")
         store_module.NotificationStore = FakeNotificationStore
         oauth_module = type(sys)("mailbox_oauth")
+        oauth_module.EVENTS_DATABASE = "mailbox-events.db"
+        oauth_module.EVENTS_PATH = "/events/mcp"
         oauth_module.event_grant_live_readonly = lambda db, resource, principal, *, enabled: (
             db == self.root / ".mailbox_oauth" / "mailbox.db"
             and resource == "https://mailbox.example.test/mcp"

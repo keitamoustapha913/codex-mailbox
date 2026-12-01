@@ -67,11 +67,12 @@ original controls after current work has been collected. Use the local
 
 ## Optional Work notifications
 
-Report-ready notifications are off by default. `codex-mailbox notifications
-status` shows local readiness without printing subscription credentials. The
-existing pull tools continue to work independently. Review the [Phase 6C
-owner runbook](docs/phase-6c-notifications.md) for deployment, separate OAuth
-consent, a one-event Work trial and rollback before enabling notifications.
+Report-ready notifications are off by default. Connect them through the
+dedicated private `/events/mcp` plugin with a separate Events-only OAuth grant.
+The existing `/mcp` connection serves mailbox pull tools. Use
+`codex-mailbox notifications status` for local notification counts.
+See the [dedicated Events runbook](docs/phase-6g-dedicated-events.md) for
+deployment, owner consent, the one-event Work trial and rollback.
 
 ## Connect ChatGPT OAuth
 
@@ -143,8 +144,9 @@ name and string-valued response schema are unchanged. Refresh the ChatGPT
 tools only if the client still shows the old tool description or results.
 It stores credential digests in a private SQLite database under `.mailbox_oauth/`. Access
 tokens last up to 15 minutes. Refresh tokens rotate within a 30-day grant.
-The local owner can revoke every grant and pending approval with
-`uv run --locked server.py revoke-all`. Affected connections must
+The local owner can revoke pull grants and pending pull approvals with
+`uv run --locked server.py revoke-all`. Add `--events` to revoke only
+the separate Events grants and approvals. Affected connections must
 authorize again.
 
 The legacy proof-of-concept entry point is `legacy_server.py`. It is

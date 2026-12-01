@@ -48,13 +48,15 @@ class EventsRPC:
     """
 
     def __init__(self, store, webhook, oauth, *, authorize_subscription=None,
-                 eligible_sessions: Callable[[str], Any] | None = None, clock=time.time):
+                 eligible_sessions: Callable[[str], Any] | None = None, clock=time.time,
+                 require_explicit_all: bool = False):
         self.store = store
         self.webhook = webhook
         self.oauth = oauth
         self.authorize_subscription = authorize_subscription
         self.eligible_sessions = eligible_sessions or (lambda principal: set())
         self.clock = clock
+        self.require_explicit_all = require_explicit_all
         self._challenge_semaphore = asyncio.Semaphore(2)
         self._pending_challenges = 0
         self._verifications: dict[str, object] = {}
@@ -135,11 +137,28 @@ class EventsRPC:
             raise EventError(-32602, "Invalid event list request.")
         if params and params.get("cursor") is not None:
             raise EventError(-32602, "Event history is not available.")
-        return {"events": [self._definition()], "nextCursor": None}
+        definition = self._definition()
+        if self.require_explicit_all:
+            schema = definition["inputSchema"]
+            schema["properties"]["all_sessions"] = {
+                "type": "boolean", "const": True,
+                "description": "Set true only when the owner explicitly requests every linked session. Omit for an exact filter.",
+            }
+            schema["anyOf"] = [
+                {"required": ["session_id"], "not": {"required": ["all_sessions"]}},
+                {"required": ["task_id"], "not": {"required": ["all_sessions"]}},
+                {"required": ["all_sessions"], "maxProperties": 1},
+            ]
+        return {"events": [definition], "nextCursor": None}
 
-    @staticmethod
-    def _filters(arguments: Any) -> tuple[str | None, str | None]:
-        if arguments is _MISSING:
+    def _filters(self, arguments: Any) -> tuple[str | None, str | None]:
+        if self.require_explicit_all:
+            if isinstance(arguments, dict) and set(arguments) == {"all_sessions"} and arguments["all_sessions"] is True:
+                return None, None
+            if (not isinstance(arguments, dict) or not arguments
+                    or any(value is None for value in arguments.values())):
+                raise EventError(-32602, "Supply an exact filter or explicitly request all linked sessions.")
+        elif arguments is _MISSING:
             return None, None
         if not isinstance(arguments, dict) or set(arguments) - {"session_id", "task_id"}:
             raise EventError(-32602, "Invalid event filters.")

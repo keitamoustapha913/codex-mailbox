@@ -31,6 +31,10 @@ CHATGPT_CLIENT = "https://chatgpt.com/oauth/client.json"
 CHATGPT_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
 SCOPE = "mailbox:tools"
 EVENT_SCOPE = "mailbox:events"
+EVENTS_PREFIX = "/events"
+EVENTS_PATH = EVENTS_PREFIX + "/mcp"
+EVENTS_DATABASE = "mailbox-events.db"
+EVENTS_PRINCIPAL_PREFIX = "events:"
 OWNER = "mailbox-owner"
 APPROVAL_TTL = 300
 CODE_TTL = 90
@@ -72,8 +76,12 @@ def event_grant_live_readonly(database: Path, resource: str, principal: str, *, 
     except ValueError:
         return False
     if (parts.scheme != "https" or not parts.hostname or parts.username is not None
-            or parts.password is not None or parts.path != "/mcp" or parts.query or parts.fragment):
+            or parts.password is not None or parts.path not in {"/mcp", EVENTS_PATH} or parts.query or parts.fragment):
         return False
+    if parts.path == EVENTS_PATH:
+        if not isinstance(principal, str) or not principal.startswith(EVENTS_PRINCIPAL_PREFIX):
+            return False
+        principal = principal.removeprefix(EVENTS_PRINCIPAL_PREFIX)
     path = Path(database)
     try:
         directory = path.parent.lstat()
@@ -99,6 +107,11 @@ async def load_chatgpt_metadata() -> dict:
 
 
 class MailboxOAuth:
+    default_scope = SCOPE
+
+    def supported_scopes(self) -> list[str]:
+        return [SCOPE, EVENT_SCOPE] if self._events_enabled() else [SCOPE]
+
     def __init__(
         self,
         database: Path,
@@ -151,7 +164,7 @@ class MailboxOAuth:
         # registered CIMD client before calling authorize(). Advertise Events
         # only while locally enabled; authorize() still enforces the same
         # allowlist and explicit approval for each new grant.
-        client_scope = f"{SCOPE} {EVENT_SCOPE}" if self._events_enabled() else SCOPE
+        client_scope = " ".join(self.supported_scopes())
         if (self.client is not None and self.client.scope == client_scope
                 and time.monotonic() < self.client_cache_until):
             return self.client
@@ -185,14 +198,13 @@ class MailboxOAuth:
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         if params.resource != self.resource:
             raise AuthorizeError("invalid_request", "The mailbox resource is required")
-        scopes = params.scopes or [SCOPE]
-        allowed_scopes = {SCOPE}
-        if self._events_enabled():
-            allowed_scopes.add(EVENT_SCOPE)
+        scopes = params.scopes if params.scopes is not None else [self.default_scope]
+        allowed_scopes = set(self.supported_scopes())
         if (
             not scopes
             or len(scopes) != len(set(scopes))
             or not set(scopes).issubset(allowed_scopes)
+            or (EVENT_SCOPE in scopes and not self._events_enabled())
         ):
             raise AuthorizeError("invalid_scope", "The requested mailbox permissions are unavailable")
         if not TOKEN_PATTERN.fullmatch(params.code_challenge):
@@ -206,7 +218,7 @@ class MailboxOAuth:
                 raise AuthorizeError("temporarily_unavailable", "Too many pending authorizations")
             db.execute(
                 "INSERT INTO approvals (key, reference, params, expires) VALUES (?, ?, ?, ?)",
-                (digest(key), reference, params.model_dump_json(), now + APPROVAL_TTL),
+                (digest(key), reference, params.model_copy(update={"scopes": scopes}).model_dump_json(), now + APPROVAL_TTL),
             )
         # The web adapter converts the internal key to an HttpOnly cookie before any redirect.
         return f"/oauth/approve/{reference}?key={key}"
@@ -241,9 +253,9 @@ class MailboxOAuth:
             if row is None:
                 return None
             params = AuthorizationParams.model_validate_json(row["params"])
-            scopes = params.scopes or [SCOPE]
-            if (not scopes or len(scopes) != len(set(scopes))
-                    or not set(scopes).issubset({SCOPE, EVENT_SCOPE})
+            scopes = params.scopes or [self.default_scope]
+            if (params.resource != self.resource or not scopes or len(scopes) != len(set(scopes))
+                    or not set(scopes).issubset(self.supported_scopes())
                     or (EVENT_SCOPE in scopes and not self._events_enabled())):
                 return None
             return tuple(scope for scope in (SCOPE, EVENT_SCOPE) if scope in scopes)
@@ -286,7 +298,9 @@ class MailboxOAuth:
             params = AuthorizationParams.model_validate_json(row["params"])
             if params.resource != self.resource:
                 return ApprovalResult("unavailable")
-            if EVENT_SCOPE in (params.scopes or []) and not self._events_enabled():
+            scopes = params.scopes or [self.default_scope]
+            if approve and (not set(scopes).issubset(self.supported_scopes())
+                            or (EVENT_SCOPE in scopes and not self._events_enabled())):
                 return ApprovalResult("unavailable")
             if row["finished"]:
                 if row["family"] is None and not approve:
@@ -308,7 +322,7 @@ class MailboxOAuth:
                 family = secrets.token_hex(16)
                 code = self.approval_code(key, family)
                 db.execute("DELETE FROM credentials WHERE expires <= ?", (now,))
-                self.save(db, code, "code", params.scopes or [SCOPE], now + CODE_TTL, family, row["params"])
+                self.save(db, code, "code", scopes, now + CODE_TTL, family, row["params"])
             db.execute("INSERT INTO approval_results (key, family) VALUES (?, ?)", (key_digest, family))
             db.execute("UPDATE approvals SET expires = ? WHERE key = ?", (now + CODE_TTL, key_digest))
             if approve:
@@ -509,3 +523,22 @@ class MailboxOAuth:
         for family in event_families:
             self._notify_event_revoked(family)
         return len(event_families)
+
+
+class DedicatedEventsOAuth(MailboxOAuth):
+    """Separate OAuth database and subscription namespace for the Events resource."""
+    default_scope = EVENT_SCOPE
+
+    def supported_scopes(self) -> list[str]:
+        return [EVENT_SCOPE]
+
+    def event_principal(self, token: str) -> str | None:
+        family = super().event_principal(token)
+        return EVENTS_PRINCIPAL_PREFIX + family if family else None
+
+    def event_grant_live(self, principal: str) -> bool:
+        return (isinstance(principal, str) and principal.startswith(EVENTS_PRINCIPAL_PREFIX)
+                and super().event_grant_live(principal.removeprefix(EVENTS_PRINCIPAL_PREFIX)))
+
+    def _notify_event_revoked(self, principal: str | None) -> None:
+        super()._notify_event_revoked(EVENTS_PRINCIPAL_PREFIX + principal if principal else None)

@@ -314,7 +314,7 @@ class NotificationStore:
             row = db.execute("SELECT * FROM notification_subscriptions WHERE subscription_id = ?", (subscription_id,)).fetchone()
         return self._safe_subscription(row, now)
 
-    def list_subscriptions(self, principal: str | None = None) -> list[dict]:
+    def list_subscriptions(self, principal: str | None = None, *, include_principal: bool = False) -> list[dict]:
         if not self._tables_exist():
             return []
         now = now_timestamp()
@@ -323,7 +323,11 @@ class NotificationStore:
                 rows = db.execute("SELECT * FROM notification_subscriptions ORDER BY created_at, subscription_id").fetchall()
             else:
                 rows = db.execute("SELECT * FROM notification_subscriptions WHERE principal = ? ORDER BY created_at, subscription_id", (principal,)).fetchall()
-        return [self._safe_subscription(row, now) for row in rows]
+        summaries = [self._safe_subscription(row, now) for row in rows]
+        if include_principal:
+            for summary, row in zip(summaries, rows):
+                summary["principal"] = row["principal"]
+        return summaries
 
     def get_subscription_internal(self, subscription_id: str) -> dict | None:
         if not self._tables_exist():
@@ -345,6 +349,20 @@ class NotificationStore:
                            lease_until = NULL, updated_at = ? WHERE subscription_id = ?
                            AND state IN ('pending', 'retrying', 'leased')""", (now, subscription_id))
         return result.rowcount == 1
+
+    def retire_legacy_subscriptions(self, dedicated_prefix: str) -> None:
+        """Keep legacy history and cancel pending sends when switching resource."""
+        now = now_timestamp()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""UPDATE notification_subscriptions SET active = 0, updated_at = ?
+                WHERE active = 1 AND substr(principal, 1, ?) != ?""",
+                       (now, len(dedicated_prefix), dedicated_prefix))
+            db.execute("""UPDATE notification_deliveries SET state = 'disabled', lease_token = NULL,
+                lease_until = NULL, updated_at = ? WHERE state IN ('pending', 'retrying', 'leased')
+                AND subscription_id IN (SELECT subscription_id FROM notification_subscriptions
+                WHERE substr(principal, 1, ?) != ?)""",
+                       (now, len(dedicated_prefix), dedicated_prefix))
 
     def cancel_principal(self, principal: str) -> int:
         """Revoke subscriptions and pending delivery when their OAuth grant is revoked."""

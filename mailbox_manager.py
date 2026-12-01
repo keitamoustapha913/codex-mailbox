@@ -357,23 +357,31 @@ def notification_command(args, root=ROOT):
         if origin is None:
             print("Eligible subscription coverage: unavailable (the pinned resource is unavailable).")
         else:
-            from mailbox_oauth import event_grant_live_readonly
+            from mailbox_oauth import EVENTS_DATABASE, EVENTS_PATH, event_grant_live_readonly
 
+            oauth_directory = root / ".mailbox_oauth"
+            events_database = oauth_directory / EVENTS_DATABASE
+            # Keep status usable with legacy deployments and after software rollback.
+            oauth_database, resource_path = ((events_database, EVENTS_PATH) if events_database.exists()
+                                            else (oauth_directory / "mailbox.db", "/mcp"))
+            exact = 0
             authorized_principals = set()
             if enabled:
-                for subscription in store.list_subscriptions():
+                for subscription in store.list_subscriptions(include_principal=True):
                     if not subscription.get("active"):
                         continue
                     principal = subscription.get("principal")
                     if event_grant_live_readonly(
-                        root / ".mailbox_oauth" / "mailbox.db", origin + "/mcp", principal,
-                        enabled=True,
+                        oauth_database, origin + resource_path, principal, enabled=True,
                     ):
                         authorized_principals.add(principal)
+                        if subscription.get("session_filter") == args.session and subscription.get("task_filter") is None:
+                            exact += 1
             count = (store.active_subscription_count(
                 args.session, authorized_principals=authorized_principals,
             ) if enabled else 0)
             print(f"Eligible active subscriptions covering selected linked session: {int(count)}")
+            print(f"Eligible subscriptions restricted to this session without a task filter: {exact}")
     else:
         print(f"Stored active, unexpired subscriptions: {int(state.get('subscriptions_active', 0))}")
     print("ChatGPT authorization for event subscriptions is separate.")
