@@ -64,6 +64,10 @@ def parse_args():
     recovery.add_argument("--turn", help="Verified Codex turn ID for a queue orphan")
     recovery.add_argument("--user-item", help="Verified Codex user item ID")
     recovery.add_argument("--apply", metavar="EVIDENCE_SHA256", help="Apply exactly the reviewed dry-run evidence")
+    recovery.add_argument("--owner-attested", action="store_true",
+                          help="Review local history without claiming independent historical authenticity")
+    recovery.add_argument("--review-response", action="store_true",
+                          help="Show the exact JSON-escaped report on the local controlling terminal in dry run")
     recovery.add_argument("--backup-dir", type=Path, help="New private directory outside the live checkout")
     return parser.parse_args()
 

@@ -32,7 +32,81 @@ or an accepted but now missing queue entry yields a recovery-required
 reason and never authorizes resubmission. An explicit RPC rejection
 is still handled as rejected and does not by itself authorize a retry.
 
-## Loaded rollouts and provenance
+## Owner-attested recovery with clients connected
+
+Use the local `restore-report --owner-attested` option for an exact historical
+completion when the owner accepts the stated trust limits. The selected
+thread must be idle or saved and its exact queue entry absent. A loaded idle
+thread, an open writable descriptor, and a group-write bit do not require
+closing the client or changing the rollout mode for this option. Other
+sessions may continue normal work. World-writable sources, wrong ownership,
+hard links, path substitutions, incomplete records, ambiguity, active target
+work, and conflicting results remain stop conditions.
+
+The option separates four questions.
+
+- **Capture consistency.** The command opens only the exact App Server
+  rollout under local Codex history, walking without symlinks. It hashes the
+  bounded read twice, compares file identity and metadata, and retries up
+  to twice when the same inode grows and the captured prefix still matches.
+  Persistent changes and changes during the confirming read fail closed.
+- **Task correlation.** A complete bounded App Server history scan must
+  locate one exact client message. The saved assistant role, item ID, exact
+  text and completion record must agree with the correlated protocol
+  result. Group write does not weaken these checks.
+- **Authorization.** Review the new digest and the stated trust metadata.
+  Only the local CLI accepts it for an explicit `--owner-attested --apply`,
+  with a fresh private verified backup directory for each task. The option
+  is absent from MCP tools and ordinary adapter recovery.
+- **Historical authenticity.** The App Server projection can share the
+  rollout as its underlying source. A matching SHA-256, closed descriptor
+  or private copy cannot establish who originally wrote it. Do not approve
+  evidence you do not trust as the owner of the source.
+
+The evidence digest binds the task, session, thread, queue, turn, user and
+final item, exact response digest, relevant saved turn records, source
+identity and mode, and expected journal state. Only the exact response is
+held in a private temporary file during verification. The local process
+verifies its hash and removes it. No unrelated rollout history is copied
+into the evidence directory. Optionally add `--review-response` to a
+metadata-only command to review the exact response as an escaped JSON string
+on your controlling terminal. Keep that output local.
+
+Run from the owner-attested worktree with the production state paths:
+
+```bash
+live="$HOME/master-workspace-5/codex-mailbox"
+cd "$HOME/master-workspace-5/codex-mailbox-phase6h-attested"
+recovery() {
+  uv run --locked --offline python -B codex_adapter.py \
+    --state-dir "$live/.mailbox_adapter" --mailbox-state-dir "$live/.mailbox_messages" \
+    restore-report --owner-attested "$@"
+}
+recovery c3828258d1884085bf1519671f5f0925
+recovery 9090c7662fe84b0a9bb8302c69d7121d \
+  --turn 01a22fff-d432-7e72-a22e-7333618f654d \
+  --user-item 01a22fff-d554-7bd2-a081-907a7105c7ad
+```
+
+Check that no cutover is in progress. At apply, use the same function, the
+approved digest and a fresh private backup path. Suggested owner approval:
+
+> I approve owner-attested recovery for the listed task and exact evidence
+> digest. I accept that the local history is not independently authenticated
+> and authorize storing only the verified original response.
+
+Apply uses the existing registry lock to exclude deployment and the target
+session lock to exclude its adapter worker. It prepares the verified backup
+and stores a private approval receipt, then captures fresh evidence again
+before persisting. The backup receipt records the accepted trust limits and
+digest, not an assertion that the apply succeeded. It retains existing
+checkpoint, report, and terminal commit boundaries and suppresses
+notifications. A crash or target state change invalidates the reviewed
+precondition digest. Reverify and review the new digest before continuing.
+If the report already committed, an exact repeat with a current review can
+only confirm the existing result. No task is resubmitted.
+
+## Strict recovery with the original verifier
 
 Codex 0.172.0 history methods return projected thread items. In the actual
 SEH case, both paginated and point reads identify two saved tool outputs
