@@ -32,17 +32,74 @@ or an accepted but now missing queue entry yields a recovery-required
 reason and never authorizes resubmission. An explicit RPC rejection
 is still handled as rejected and does not by itself authorize a retry.
 
+## Loaded rollouts and provenance
+
+Codex 0.172.0 history methods return projected thread items. In the actual
+SEH case, both paginated and point reads identify two saved tool outputs
+as `agentMessage` with `final_answer`. The turn response also omits the
+saved final message. `thread/timeline/list` uses that same item type and
+contains a turn boundary but no independently authenticated completion
+text. A private copy and repeat read could detect accidental changes
+during capture, but cannot establish who wrote group-writable history
+or make protocol projections independent of their source. This command
+does not accept an evidence copy or a caller-supplied rollout path.
+
+The verifier rejects group or other write permission, multiple hard
+links, symlinks in path components and unfinished JSONL records. It
+compares the open inode, current path, size, mode, owner, link count,
+mtime and ctime before accepting a complete scan. This detects changes
+during verification and does not attest historical integrity.
+
+An otherwise idle thread can retain a writable rollout file descriptor.
+`thread/unsubscribe` removes only the calling connection's subscription.
+The last subscriber leaving can trigger unload after the inactivity
+delay. It does not fence another client or force immediate unloading.
+Under separate owner authorization, close or detach clients of only
+the two selected threads through their normal controls, confirm
+`thread/read` reports `notLoaded`, queues are empty, and check open
+descriptors before making any permitted maintenance change. If any
+client remains attached or another writer can reopen the files, stop.
+Do not use archive, delete, forced detach, or a shared App Server restart
+as part of this recovery check. Because both links are live-only, an
+unloaded thread holds later dispatch until the owner opens it again
+through the normal controls.
+
+```bash
+rollouts="$HOME/.codex/sessions/2026/11/30"
+seh_rollout="$rollouts/rollout-2026-11-30T10-21-23-01a22bc2-4b0e-7af2-85fe-0bbff7284e22.jsonl"
+erp_rollout="$rollouts/rollout-2026-11-30T10-27-19-01a22bc7-b8ec-7d31-8c10-fd7d43022545.jsonl"
+stat -c '%a %u %d:%i %h %s %n' -- "$seh_rollout" "$erp_rollout"
+lsof -a -u "$(id -un)" -- "$seh_rollout" "$erp_rollout"
+sha256sum -- "$seh_rollout" "$erp_rollout"
+```
+
+A writable descriptor in `lsof` has a `w` or `u` access marker.
+An empty listing alone is insufficient if process visibility is incomplete
+or new work can start. Permission tightening has its own owner approval
+and must target only the confirmed original files. Preserve metadata,
+verify the same inode and content digest afterward, and rerun both dry
+runs below. Changing mode does not retroactively establish provenance.
+If the owner cannot establish trust in the original history, do not
+publish a recovered report from it.
+
+[Codex App Server lifecycle](https://developers.openai.com/codex/app-server)
+· [Pinned Codex unsubscribe tests](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/app-server/tests/suite/v2/thread_unsubscribe.rs)
+
 ## Verify the two saved reports
 
-First retrieve the Phase 6H preparation report. Wait for the existing Phase 6G
-helper to reach a terminal outcome on its own. Do not stop or extend
-it, and pause if any cutover is underway. Verify production status and
-confirm notifications are disabled. The dry runs print only IDs, a timestamp
+First retrieve the Phase 6H preparation report. Recovery is independent
+of a pending deployment. Check the original Phase 6G helper log and the
+separate owner-disarm record if present, and confirm no competing cutover
+is underway or armed. A waiting attempt can be disarmed before cutover
+under separate owner approval while holding the production registry lock.
+Verify production status and confirm notifications are disabled. The dry runs print only IDs, a timestamp
 and SHA-256 digests. Check that the selected tasks and identities match the
 owner's local investigation.
 
 ```bash
 cat "$HOME/.local/state/codex-mailbox-phase6g-retry-1/"{status.json,events.log}
+cat "$HOME/.local/state/codex-mailbox-phase6g-retry-1/owner-disarm.json"
+systemctl --user list-units 'codex-mailbox*deploy*' --state=active,activating,deactivating
 cd "$HOME/master-workspace-5/codex-mailbox"
 git status --short --branch
 git rev-parse --short HEAD

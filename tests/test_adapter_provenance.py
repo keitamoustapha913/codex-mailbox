@@ -1,7 +1,11 @@
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import adapter.provenance as provenance
 
 from adapter.provenance import EvidenceError, saved_final
 
@@ -88,3 +92,72 @@ class ProvenanceTests(unittest.TestCase):
         self.source()
         with self.assertRaises(EvidenceError):
             self.verify()
+
+    def test_group_writable_source_fails_even_with_matching_protocol_text(self):
+        self.source()
+        self.path.chmod(0o664)
+        with self.assertRaisesRegex(EvidenceError, "group- or other-writable"):
+            self.verify()
+
+    def test_hard_link_is_rejected(self):
+        self.source()
+        os.link(self.path, self.path.with_name("another.jsonl"))
+        with self.assertRaisesRegex(EvidenceError, "exactly one link"):
+            self.verify()
+
+    def test_symlink_parent_is_rejected_even_inside_history(self):
+        self.source()
+        real_parent = self.path.parent / "real"
+        real_parent.mkdir()
+        self.path.rename(real_parent / self.path.name)
+        alias = self.path.parent / "alias"
+        alias.symlink_to(real_parent, target_is_directory=True)
+        self.path = alias / self.path.name
+        with self.assertRaises(EvidenceError):
+            self.verify()
+
+    def test_partial_jsonl_record_is_not_accepted_as_complete(self):
+        self.source()
+        self.path.write_bytes(self.path.read_bytes().rstrip(b"\n"))
+        with self.assertRaisesRegex(EvidenceError, "partial JSONL"):
+            self.verify()
+
+    def test_changed_rollout_is_rejected_after_parse(self):
+        real_parser = provenance._completed_message
+
+        def append(path):
+            with path.open("ab") as file:
+                file.write(b"{}\n")
+
+        def rewrite(path):
+            info = path.stat()
+            contents = path.read_bytes()
+            path.write_bytes(contents.replace(b"task_started", b"task_changed"))
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        def truncate(path):
+            path.write_bytes(b"")
+
+        def rotate(path):
+            contents = path.read_bytes()
+            path.rename(path.with_suffix(".old"))
+            path.touch(mode=0o600)
+            path.write_bytes(contents)
+
+        for change in (append, rewrite, truncate, rotate):
+            with self.subTest(change=change.__name__):
+                self.source()
+
+                def parse_then_change(*args):
+                    item = real_parser(*args)
+                    change(self.path)
+                    return item
+
+                with patch.object(provenance, "_completed_message", side_effect=parse_then_change):
+                    with self.assertRaisesRegex(EvidenceError, "changed during verification"):
+                        self.verify()
+
+    def test_matching_id_and_text_with_wrong_item_type_is_rejected(self):
+        self.source()
+        with self.assertRaises(EvidenceError):
+            self.verify([dict(self.final, type="functionCallOutput")])
