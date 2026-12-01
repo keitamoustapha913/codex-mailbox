@@ -51,15 +51,17 @@ def timestamp() -> str:
 
 
 class Mailbox:
-    def __init__(self, database: Path):
+    def __init__(self, database: Path, *, migrate: bool = True):
         self.database = database
-        fd = os.open(database, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        fd = os.open(database, (os.O_CREAT if migrate else 0) | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise PermissionError("The message database must be owner-only (0600).")
         finally:
             os.close(fd)
+        if not migrate:
+            return
         with self.connect() as db:
             db.execute("PRAGMA journal_mode = WAL")
             # Hold the writer lock for schema inspection and rebuild so other mailbox
@@ -383,7 +385,7 @@ class Mailbox:
         return dict(row)
 
     def adapter_update(
-        self, session_id: str, task_id: str, status: str, *, report: str | None = None
+        self, session_id: str, task_id: str, status: str, *, report: str | None = None, recovered: bool = False
     ) -> dict[str, str | None]:
         require_id(session_id, "session")
         require_id(task_id, "task")
@@ -413,6 +415,10 @@ class Mailbox:
         }
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if recovered:
+                disabled = db.execute("SELECT enabled FROM notification_settings WHERE singleton=1").fetchone()
+                if status != "completed" or disabled is None or disabled["enabled"] != 0:
+                    raise MailboxError("Saved report recovery requires disabled notifications.")
             current = db.execute(
                 "SELECT task_id, session_id, status, report, created_at, updated_at FROM tasks "
                 "WHERE session_id = ? AND task_id = ? AND adapter_owned = 1",
@@ -424,6 +430,9 @@ class Mailbox:
                 return dict(current)
             if current["status"] in terminal:
                 raise MailboxError("Terminal adapter task cannot be changed.")
+            if recovered and (current["status"] not in {"queued", "recovery_required"} or current["report"] is not None):
+                raise MailboxError("The task no longer matches an unresolved report recovery.")
+
             if status not in transitions.get(current["status"], set()):
                 raise MailboxError("Adapter task status transition is not allowed.")
             row = db.execute(
@@ -432,7 +441,7 @@ class Mailbox:
                    RETURNING task_id, session_id, status, report, created_at, updated_at""",
                 (status, report, timestamp(), session_id, task_id),
             ).fetchone()
-            if status == "completed":
+            if status == "completed" and not recovered:
                 # Capture a durable, audience-bounded intent in the same commit as the
                 # report. Event/outbox materialization can then be retried after a crash.
                 intent_task_id = None

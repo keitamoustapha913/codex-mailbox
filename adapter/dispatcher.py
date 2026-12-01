@@ -1,9 +1,11 @@
 """Claim and reconcile one mailbox task at a time for each linked Codex thread."""
 
+import asyncio
 import re
 
 from mailbox_store import MailboxError
-from .recovery import ObservedTask, final_items, find_user_items, queue_entries, read_turn
+from .provenance import EvidenceError, saved_final
+from .recovery import HistoryLimit, ObservedTask, final_items, find_user_items, queue_entries, read_turn
 from .rpc_client import RpcError
 
 TERMINAL = {"completed", "failed", "interrupted"}
@@ -89,14 +91,14 @@ class Dispatcher:
                 self.review_required(link, task, "dispatch_intent_missing")
                 dispatch = self.journal.get(task["task_id"])
                 observed = attachment.observe(client, link, task["task_id"])
-                return await self.reconcile(link, client, task, dispatch, observed, status)
+                return await self.reconcile(link, client, task, dispatch, observed, status, thread.get("path"))
             if status["type"] in BLOCKED_THREAD_STATES:
                 return "waiting_for_thread"
             observed = attachment.observe(client, link, task["task_id"])
             return await self.submit(link, client, task, observed)
 
         observed = attachment.observe(client, link, task["task_id"])
-        return await self.reconcile(link, client, task, dispatch, observed, status)
+        return await self.reconcile(link, client, task, dispatch, observed, status, thread.get("path"))
 
     async def submit(self, link, client, task, observed):
         task_id = task["task_id"]
@@ -120,7 +122,7 @@ class Dispatcher:
         observed.drain(client.events)
         return "queued"
 
-    async def reconcile(self, link, client, task, dispatch, observed, thread_status):
+    async def reconcile(self, link, client, task, dispatch, observed, thread_status, rollout=None):
         task_id = task["task_id"]
         queued = await queue_entries(client, link.thread_id, task_id)
         if queued:
@@ -136,7 +138,10 @@ class Dispatcher:
                     self.mailbox.adapter_update(link.session_id, task_id, "queued")
                 return "queued"
 
-        matches = await find_user_items(client, link.thread_id, task_id, observed, recorded_turn)
+        try:
+            matches = await find_user_items(client, link.thread_id, task_id, observed, recorded_turn)
+        except HistoryLimit:
+            return self.review_required(link, task, "history_scan_limit")
         if len(matches) > 1:
             return self.review_required(link, task, "duplicate_user_items")
         if matches:
@@ -152,7 +157,7 @@ class Dispatcher:
                 return self.review_required(link, task, "turn_not_visible")
             if queued and turn["status"] in TERMINAL:
                 return self.review_required(link, task, "completed_turn_still_queued")
-            return await self.update_from_turn(link, client, task, turn, observed, thread_status)
+            return await self.update_from_turn(link, client, task, turn, observed, thread_status, rollout)
 
         if queued:
             queue_id = queued[0].get("id")
@@ -169,9 +174,10 @@ class Dispatcher:
             return await self.submit(link, client, task, observed)
         if observed.wait_for_history(bool(dispatch["queue_id"] or recorded_turn)):
             return task["status"]
-        return self.review_required(link, task, "no_matching_queue_or_history")
+        reason = "accepted_queue_missing_from_history" if dispatch["queue_id"] else "no_matching_queue_or_history"
+        return self.review_required(link, task, reason)
 
-    async def update_from_turn(self, link, client, task, turn, observed, thread_status):
+    async def update_from_turn(self, link, client, task, turn, observed, thread_status, rollout=None):
         task_id = task["task_id"]
         status = turn.get("status")
         if status == "inProgress" and (turn.get("startedAt") is not None or turn["id"] in observed.turns):
@@ -197,15 +203,22 @@ class Dispatcher:
         if status != "completed":
             return self.review_required(link, task, "execution_start_unconfirmed")
 
-        finals = await final_items(client, link.thread_id, turn["id"], observed)
-        if len(finals) != 1 or not isinstance(finals[0].get("text"), str):
+        try:
+            persisted = await read_turn(client, link.thread_id, turn["id"], None)
+            if persisted is None:
+                raise EvidenceError("Completed turn is not yet visible in saved history.")
+            finals = await final_items(client, link.thread_id, turn["id"], observed)
+            item = await asyncio.to_thread(saved_final, rollout, link.thread_id, persisted, finals)
+        except (EvidenceError, HistoryLimit):
             return self.review_required(link, task, "missing_or_ambiguous_final")
-        item = finals[0]
+        if self.journal.get(task_id)["final_item_id"] not in (None, item["id"]):
+            return self.review_required(link, task, "conflicting_final_identity")
         if CREDENTIAL_MARKERS.search(item["text"]):
             return self.review_required(link, task, "final_may_contain_credentials")
         self.journal.update(task_id, final_item_id=item["id"])
         try:
-            self.mailbox.adapter_update(link.session_id, task_id, "completed", report=item["text"])
+            self.mailbox.adapter_update(link.session_id, task_id, "completed", report=item["text"],
+                                        recovered=task["status"] == "recovery_required")
         except MailboxError:
             return self.review_required(link, task, "final_report_rejected")
         self.journal.update(task_id, state="completed", recovery_state=None)

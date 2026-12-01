@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,13 +27,22 @@ class TestServer:
         self.turns = []
         self.sent = 0
         self.disconnect = None
+        home = Path(link.cwd)
+        (home / "sessions").mkdir(exist_ok=True)
+        self.rollout = home / "sessions" / (link.thread_id + ".jsonl")
+        self.rollout.touch(mode=0o600)
+        self.save("session_meta", id=link.thread_id)
+
+    def save(self, kind, **payload):
+        with self.rollout.open("a") as stream:
+            stream.write(json.dumps({"type":kind, "payload":payload}) + "\n")
 
     async def call(self, method, params=None):
         params = params or {}
         self.socket.append(method)
         if method == "thread/read":
             return {"thread": {"id": self.link.thread_id, "cwd": self.link.cwd, "status": self.thread_status,
-                               "name": self.thread_name}}
+                               "name": self.thread_name, "path": str(self.rollout)}}
         if method == "thread/resume":
             self.thread_status = {"type": "idle"}
             return {"thread": {"id": self.link.thread_id, "cwd": self.link.cwd, "status": self.thread_status}}
@@ -60,6 +70,7 @@ class TestServer:
         self.thread_status = {"type": "active", "activeFlags": []}
         turn = uuid4().hex
         self.items.append({"turnId": turn, "item": {"type": "userMessage", "id": uuid4().hex, "clientId": task_id}})
+        self.save("event_msg", type="task_started", turn_id=turn)
         self.turns.append({"id": turn, "status": "inProgress", "startedAt": 123})
         return turn
 
@@ -71,14 +82,19 @@ class TestServer:
             "type": "agentMessage", "id": uuid4().hex, "phase": "commentary", "text": "Exclude this",
         }})
         if report is not None:
+            item_id = uuid4().hex
             self.items.append({"turnId": turn, "item": {
-                "type": "agentMessage", "id": uuid4().hex, "phase": "final_answer", "text": report,
+                "type": "agentMessage", "id": item_id, "phase": "final_answer", "text": report,
             }})
+            self.save("response_item", type="message", role="assistant", phase="final_answer", status="completed",
+                      id=item_id, content=[{"type":"output_text", "text":report}])
+        self.save("event_msg", type="task_complete", turn_id=turn, completed_at=124, last_agent_message=report)
 
 
 class DispatchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict("os.environ", {"CODEX_HOME": str(self.root)}))
         self.mailbox = Mailbox(mailbox_database(self.root / "messages"))
         self.journal = Journal(journal_database(self.root / "adapter"))
         self.dispatcher = Dispatcher(self.mailbox, self.journal)
@@ -144,6 +160,21 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mailbox.get_status(second)["status"], "queued")
         self.assertNotIn("turn/steer", self.server.socket)
         self.assertNotIn("turn/interrupt", self.server.socket)
+
+    async def test_mislabeled_tool_items_do_not_hold_a_verified_completion(self):
+        task = self.enqueue(self.link)
+        await self.dispatcher.cycle(self.link, self.server)
+        turn = self.server.start(task)
+        await self.dispatcher.cycle(self.link, self.server)
+        for label in ("tool-a", "tool-b"):
+            self.server.save("response_item", type="function_call_output", call_id=label)
+            self.server.items.append({"turnId": turn, "item": {
+                "type": "agentMessage", "id": label, "phase": "final_answer", "text": "Tool output",
+            }})
+        self.server.finish(turn, "completed", "Original assistant message")
+        self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "completed")
+        self.assertEqual(self.mailbox.get_report(task)["report"], "Original assistant message")
+        self.assertEqual(self.server.sent, 1)
 
     async def test_lost_ack_recovered_across_adapter_reopen_without_resending(self):
         task = self.enqueue(self.link)

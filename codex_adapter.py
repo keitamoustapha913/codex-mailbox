@@ -12,6 +12,7 @@ from uuid import UUID
 from adapter.dispatcher import Dispatcher, read_binding
 from adapter.journal import Journal, Link, journal_database
 from adapter.recovery import pages
+from adapter.restore_report import restore
 from adapter.rpc_client import RpcClient, RpcError, verify_cli_version
 from adapter.service import AdapterService, LockBusy, ServiceControl
 from mailbox_store import Mailbox, MailboxError, mailbox_database, require_id
@@ -58,6 +59,12 @@ def parse_args():
     decisions.add_argument("--retry-uncertain", action="store_true",
                            help="Authorize one retry after reconciliation, acknowledging possible duplicate execution")
     decisions.add_argument("--abandon", action="store_true", help="End tracking without cancelling any Codex turn")
+    recovery = commands.add_parser("restore-report", help="Verify and optionally restore an exact saved assistant response")
+    recovery.add_argument("task_id")
+    recovery.add_argument("--turn", help="Verified Codex turn ID for a queue orphan")
+    recovery.add_argument("--user-item", help="Verified Codex user item ID")
+    recovery.add_argument("--apply", metavar="EVIDENCE_SHA256", help="Apply exactly the reviewed dry-run evidence")
+    recovery.add_argument("--backup-dir", type=Path, help="New private directory outside the live checkout")
     return parser.parse_args()
 
 
@@ -124,6 +131,8 @@ def review_dispatch(args, mailbox, journal, control):
 
 
 async def run(args):
+    if args.command == "restore-report":
+        return await restore(args)
     if args.command == "discover":
         return await discover(args)
     database = mailbox_database(args.mailbox_state_dir)

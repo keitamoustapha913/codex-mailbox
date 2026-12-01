@@ -251,6 +251,8 @@ correlated Codex turn. The task can then report `awaiting_approval`,
 `awaiting_user_input`, `completed`, `failed`, or `interrupted`. A connection
 problem appears in local adapter health. An unresolved submission or missing
 final response appears as `recovery_required`.
+For a completed turn with a verified saved assistant response, see the
+[local report recovery runbook](docs/phase-6h-mailbox-recovery.md).
 
 ```bash
 uv run --locked codex_adapter.py review TASK_ID

@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from adapter.dispatcher import Dispatcher
@@ -33,6 +33,7 @@ class NotificationCompletionTests(unittest.IsolatedAsyncioTestCase):
         session = mailbox.register("Fixture")["session_id"]
         link = Link(session, str(uuid4()), "Fixture", str(root / "fixture.sock"), str(root), False)
         journal.link(link)
+        self.enterContext(patch.dict("os.environ", {"CODEX_HOME": str(root)}))
         server = TestServer(link)
 
         async def running_task(prompt):

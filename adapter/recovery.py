@@ -8,10 +8,14 @@ PAGE_LIMIT = 50
 MAX_PAGES = 64
 
 
-async def pages(client, method, *, objects=True, **params):
+class HistoryLimit(ConnectionError):
+    """History was readable but exceeded the conservative reconciliation bound."""
+
+
+async def pages(client, method, *, objects=True, max_pages=None, **params):
     cursor = None
     seen = set()
-    for _ in range(MAX_PAGES):
+    for _ in range(MAX_PAGES if max_pages is None else max_pages):
         arguments = dict(params, limit=PAGE_LIMIT)
         if cursor is not None:
             arguments["cursor"] = cursor
@@ -28,7 +32,7 @@ async def pages(client, method, *, objects=True, **params):
         if not isinstance(cursor, str) or cursor in seen:
             raise ConnectionError("Invalid Codex pagination cursor.")
         seen.add(cursor)
-    raise ConnectionError("Codex history exceeded the adapter's reconciliation limit.")
+    raise HistoryLimit("Codex history exceeded the adapter's reconciliation limit.")
 
 
 async def queue_entries(client, thread_id, client_id):
@@ -105,12 +109,12 @@ def is_final(item):
     return item.get("type") == "agentMessage" and item.get("phase") == "final_answer"
 
 
-async def find_user_items(client, thread_id, client_id, observed, turn_id=None):
+async def find_user_items(client, thread_id, client_id, observed, turn_id=None, *, max_pages=None):
     found = set(observed.user_items if observed else ())
     params = {"threadId": thread_id, "sortDirection": "desc"}
     if turn_id:
         params["turnId"] = turn_id
-    async for page in pages(client, "thread/items/list", **params):
+    async for page in pages(client, "thread/items/list", max_pages=max_pages, **params):
         for entry in page:
             item = entry.get("item", {})
             if item.get("type") == "userMessage" and item.get("clientId") == client_id:

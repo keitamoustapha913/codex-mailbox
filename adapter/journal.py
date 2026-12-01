@@ -99,12 +99,18 @@ def _link_from_row(row: sqlite3.Row | None) -> Link | None:
 class Journal:
     """Durable binding and dispatch metadata store; never stores message text."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, migrate: bool = True):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if migrate:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory_info = self.path.parent.stat()
         if directory_info.st_uid != os.getuid() or stat.S_IMODE(directory_info.st_mode) != 0o700:
             raise PermissionError("journal directory must be owned by the current user with mode 0700")
+        if not migrate:
+            info = self.path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise PermissionError("Existing journal must be a private database.")
+            return
         if self.path.is_symlink():
             raise PermissionError("journal database must not be a symbolic link")
         if self.path.exists():
