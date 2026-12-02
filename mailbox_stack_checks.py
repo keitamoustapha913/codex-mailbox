@@ -13,7 +13,7 @@ from typing import Callable
 
 import httpx
 
-from adapter.rpc_client import SUPPORTED_VERSION, _validate_socket_path
+from adapter.rpc_client import SUPPORTED_APP_SERVER_VERSIONS, SUPPORTED_VERSION, _validate_socket_path
 from codex_adapter import default_socket
 from mailbox_oauth import EVENT_SCOPE, SCOPE
 from oauth_server import https_origin, get_tunnel_origin
@@ -311,7 +311,7 @@ class StackChecks:
         socket_identity = payload.get("socketPath", payload.get("socket_path"))
         return (
             cli_version == SUPPORTED_VERSION
-            and daemon_version == SUPPORTED_VERSION
+            and daemon_version in SUPPORTED_APP_SERVER_VERSIONS
             and isinstance(socket_identity, str)
             and Path(socket_identity).resolve() == self.socket_path.resolve()
         )

@@ -170,19 +170,22 @@ class StackChecksTests(unittest.TestCase):
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(str(socket_path))
         socket_path.chmod(0o600)
+        daemon_version = "0.172.0"
         checks = StackChecks(
             self.root,
             socket_path=socket_path,
             command_runner=lambda command, **kwargs: Mock(
                 returncode=0,
                 stdout=("codex 0.172.0" if command[-1] == "--version" else json.dumps({
-                    "cliVersion": "0.172.0", "daemonVersion": "0.172.0", "socketPath": str(socket_path),
+                    "cliVersion": "0.172.0", "daemonVersion": daemon_version, "socketPath": str(socket_path),
                 })),
                 stderr="",
             ),
         )
         try:
-            self.assertEqual(checks.probe("daemon"), "ready")
+            for daemon_version, expected in (("0.172.0", "ready"), ("0.173.0", "ready"), ("0.174.0", "conflict")):
+                with self.subTest(daemon_version=daemon_version):
+                    self.assertEqual(checks.probe("daemon"), expected)
         finally:
             listener.close()
 

@@ -17,7 +17,8 @@ from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 
-SUPPORTED_VERSION = "0.172.0"
+SUPPORTED_VERSION = "0.172.0"  # Standalone CLI used for local daemon management.
+SUPPORTED_APP_SERVER_VERSIONS = (SUPPORTED_VERSION, "0.173.0")
 EVENT_METHODS = {
     "thread/queue/changed",
     "thread/status/changed",
@@ -45,6 +46,24 @@ SERVER_REQUEST_METHODS = {
     "mcpServer/elicitation/request",
 }
 DISCONNECT_EVENT = {"method": "$disconnect"}
+
+
+def _app_server_version(user_agent):
+    match = re.match(
+        r"^[A-Za-z0-9_.-]+/([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})(?:\s|$)",
+        user_agent if isinstance(user_agent, str) else "",
+    )
+    return match.group(1) if match else None
+
+
+class UnsupportedAppServerVersion(ConnectionError):
+    """The handshake did not identify an explicitly supported daemon."""
+
+    def __init__(self, version):
+        supported = " or ".join(SUPPORTED_APP_SERVER_VERSIONS)
+        detail = (f"Codex App Server version {version} is unsupported."
+                  if version is not None else "Codex App Server did not report a recognized version.")
+        super().__init__(f"{detail} Expected {supported}.")
 
 
 class RpcError(Exception):
@@ -197,10 +216,10 @@ class RpcClient:
             )
             user_agent = result.get("userAgent") if isinstance(result, dict) else None
             # On a shared server the first client may have selected the product name.
-            match = re.match(r"^[A-Za-z0-9_.-]+/([0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)", user_agent or "")
-            if match is None or match.group(1) != SUPPORTED_VERSION:
-                raise ConnectionError("The Codex App Server version is unsupported")
-            self.server_version = match.group(1)
+            version = _app_server_version(user_agent)
+            if version not in SUPPORTED_APP_SERVER_VERSIONS:
+                raise UnsupportedAppServerVersion(version)
+            self.server_version = version
             await self._send({"method": "initialized", "params": {}})
             return self
         except (ConnectionError, RpcError):

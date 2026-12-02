@@ -11,7 +11,8 @@ from unittest.mock import patch
 from websockets.asyncio.server import unix_serve
 from websockets.exceptions import ConnectionClosed
 
-from adapter.rpc_client import RpcClient, RpcError, verify_cli_version
+from adapter.rpc_client import RpcClient, RpcError, UnsupportedAppServerVersion, verify_cli_version
+import codex_adapter
 
 
 class RpcClientTests(unittest.IsolatedAsyncioTestCase):
@@ -57,6 +58,33 @@ class RpcClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(init["method"], "initialize")
         self.assertEqual(init["params"]["capabilities"], {"experimentalApi": True})
         self.assertEqual(self.requests[1]["method"], "initialized")
+
+    async def test_accepts_app_server_0_173_0(self):
+        async def handler(websocket):
+            await self.initialize(websocket, "codex-tui/0.173.0")
+            await websocket.wait_closed()
+
+        await self.start_server(handler)
+        async with RpcClient(self.socket_path) as client:
+            self.assertEqual(client.server_version, "0.173.0")
+        self.assertEqual(self.requests[1]["method"], "initialized")
+
+    async def test_future_app_server_version_fails_closed_with_sanitized_message(self):
+        async def handler(websocket):
+            request = json.loads(await websocket.recv())
+            self.requests.append(request)
+            await websocket.send(json.dumps({
+                "id": request["id"],
+                "result": {"userAgent": "codex-tui/0.174.0 private fixture suffix"},
+            }))
+            await websocket.wait_closed()
+
+        await self.start_server(handler)
+        with self.assertRaisesRegex(ConnectionError, r"App Server version 0\.174\.0") as error:
+            async with RpcClient(self.socket_path):
+                self.fail("An untested daemon version was accepted")
+        self.assertNotIn("private fixture suffix", str(error.exception))
+        self.assertEqual([r["method"] for r in self.requests], ["initialize"])
 
     async def test_rpc_call_returns_result_and_surfaces_only_safe_error(self):
         async def handler(websocket):
@@ -211,6 +239,19 @@ class RpcClientTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"PATH": str(binary_dir)}):
             version = await verify_cli_version(expected="0.172.0")
         self.assertEqual(version, "0.172.0")
+
+
+class AdapterCliVersionTests(unittest.TestCase):
+    def test_cli_surfaces_the_app_server_version_mismatch(self):
+        with patch("codex_adapter.parse_args"), patch(
+            "codex_adapter.run", side_effect=UnsupportedAppServerVersion("0.174.0")
+        ):
+            with self.assertRaises(SystemExit) as result:
+                codex_adapter.main()
+        self.assertEqual(
+            result.exception.code,
+            "Codex App Server version 0.174.0 is unsupported. Expected 0.172.0 or 0.173.0.",
+        )
 
 
 if __name__ == "__main__":

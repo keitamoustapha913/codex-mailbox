@@ -13,7 +13,7 @@ from adapter.dispatcher import Dispatcher, read_binding
 from adapter.journal import Journal, Link, journal_database
 from adapter.recovery import pages
 from adapter.restore_report import restore
-from adapter.rpc_client import RpcClient, RpcError, verify_cli_version
+from adapter.rpc_client import RpcClient, RpcError, UnsupportedAppServerVersion, verify_cli_version
 from adapter.service import AdapterService, LockBusy, ServiceControl
 from mailbox_store import Mailbox, MailboxError, mailbox_database, require_id
 from notification_store import NotificationStore
@@ -182,7 +182,7 @@ def main():
         result = asyncio.run(run(parse_args()))
     except LockBusy:
         raise SystemExit("The adapter or this session is busy. Retry the local command.") from None
-    except (MailboxError, RpcError) as error:
+    except (MailboxError, RpcError, UnsupportedAppServerVersion) as error:
         raise SystemExit(str(error)) from None
     except (OSError, sqlite3.Error, ValueError):
         raise SystemExit("Adapter operation failed. Check private paths, local permissions, and matching Codex versions.") from None
