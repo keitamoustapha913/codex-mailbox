@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from deployment_acceptance import Acceptance, AcceptanceError
 from deployment_guard import Guard, TERMINAL
 from deployment_host import HostMaintenance, MaintenanceError, private, require
+from deployment_systemd import cgroup, current_worker, desktop, guard_options, heartbeat, unit_status
 
 
 def private_plan(directory):
@@ -63,11 +64,16 @@ def notify(message):
 
 
 def run_guard(host, guard):
+    worker = current_worker(host, unit_name(host.plan), startup=True)
+    require(os.environ.get("WATCHDOG_USEC"), "independent_watchdog_required")
     notify("READY=1")
     host.pulse = lambda: notify("WATCHDOG=1")
     while True:
         notify("WATCHDOG=1")
         try:
+            if guard.status()["phase"] == "prepared" and time.time() < host.plan["expires"]:
+                require(desktop(host.run) == host.plan["desktop"], "desktop_or_manager_replaced")
+                host.write("guard-heartbeat.json", {**worker, "monotonic": time.monotonic()})
             phase = guard.step()
             status = deadlines(guard.status())
         except BlockingIOError:
@@ -86,17 +92,9 @@ def unit_name(plan):
     return "codex-mailbox-phase6o-guard-" + plan["cutover"] + ".service"
 
 
-def unit_text(directory):
-    # Plain absolute paths avoid unit argument escaping and shell evaluation.
-    args = (sys.executable, "-B", str(Path(__file__).resolve()), "run", str(directory))
-    require(all(re.fullmatch(r"[/A-Za-z0-9._-]+", value) for value in args), "unit_path_unsupported")
-    return (
-        "[Unit]\nDescription=One-shot Codex Mailbox maintenance and recovery\nStartLimitIntervalSec=0\n"
-        "\n"
-        "[Service]\nType=notify\nNotifyAccess=main\nWatchdogSec=110\nRestart=on-failure\nRestartSec=2\n"
-        "TimeoutStartSec=15\nTimeoutStopSec=15\nKillMode=control-group\nUMask=0077\n"
-        "ExecStart=" + " ".join(args) + "\n\n[Install]\nWantedBy=default.target\n"
-    )
+def guard_command(host):
+    return ("systemd-run", *guard_options(unit_name(host.plan)), sys.executable, "-B",
+            str(Path(__file__).resolve()), "run", str(host.directory))
 
 
 def prepare(args):
@@ -110,6 +108,8 @@ def prepare(args):
             "task": args.task, "session": args.session, "cutover": secrets.token_hex(16),
             "expires": time.time() + args.wait_seconds}
     host = HostMaintenance(Path(plan["root"]), directory, plan)
+    plan["desktop"] = desktop(host.run)
+    plan["caller_group"] = cgroup(os.getpid())
     host.write("plan.json", plan)
     private_plan(directory)
     host.revisions()
@@ -124,7 +124,7 @@ def prepare(args):
     host.routes()
     host.write("plan.json", plan)
     host.write("host.json", {"shared": shared, "ledger": ledger})
-    host.write("proposed-unit.json", {"unit": unit_name(plan), "contents": unit_text(directory)})
+    host.write("proposed-unit.json", {"unit": unit_name(plan), "kind": "transient", "argv": guard_command(host)})
     return {"phase": "prepared_locally", "cutover": plan["cutover"], "target": plan["target"],
             "wait_deadline_utc": datetime.fromtimestamp(plan["expires"], timezone.utc).isoformat(),
             "registered": False}
@@ -141,28 +141,24 @@ def verify_supervisor_checkout(target):
 def register(host, state):
     require(time.time() < host.plan["expires"], "registration_expired")
     verify_supervisor_checkout(host.plan["target"])
-    # A user manager that exits on logout cannot own this unattended guarantee.
-    linger = host.run("loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value")
-    require(linger == "yes", "user_manager_not_persistent")
+    require(desktop(host.run) == host.plan["desktop"], "desktop_or_manager_replaced")
     host.revisions()
     host.protected()
     require(host.families() == host.plan["families"], "registration_grant_drift")
     unit = unit_name(host.plan)
-    units = Path.home() / ".config/systemd/user"
-    units.mkdir(parents=True, exist_ok=True)
-    path = units / unit
-    require(not path.exists() and not path.is_symlink(), "unit_exists")
+    require(unit_status(host.run, unit).get("LoadState") == "not-found", "unit_exists")
     state.create(host.plan["target"], host.plan["cutover"], host.plan["families"])
-    # The guard is durable before remote readiness is accepted.
-    from mailbox_manager import write_atomic
+    host.run(*guard_command(host), timeout=55)
+    limit = time.monotonic() + 10
+    while True:
+        try:
+            heartbeat(host, unit)
+            break
+        except (MaintenanceError, FileNotFoundError):
+            if time.monotonic() >= limit:
+                raise
+            time.sleep(0.25)
 
-    write_atomic(path, unit_text(host.directory), 0o600)
-    # Pin a unit to default.target so the same durable state is resumed on
-    # manager restart. No production service is touched by registration.
-    host.run("systemctl", "--user", "daemon-reload")
-    host.run("systemctl", "--user", "enable", "--now", unit)
-    require(host.run("systemctl", "--user", "is-enabled", unit) == "enabled"
-            and host.run("systemctl", "--user", "is-active", unit) == "active", "unit_not_active")
 
 
 def main():
@@ -174,7 +170,7 @@ def main():
     for name in ("base", "target", "task", "session"):
         p.add_argument("--" + name, required=True)
     p.add_argument("--wait-seconds", type=int, default=600)
-    for name in ("register", "ready", "status", "cancel", "run", "launch"):
+    for name in ("register", "ready", "status", "cancel", "run", "launch", "cleanup"):
         p = sub.add_parser(name)
         p.add_argument("directory", type=Path)
         if name == "ready":
@@ -193,20 +189,26 @@ def main():
             elif args.action == "ready":
                 status = guard.status()
                 require(status["phase"] == "prepared" and time.time() < host.plan["expires"]
-                        and args.cutover == host.plan["cutover"] and
-                        host.run("systemctl", "--user", "is-enabled", unit_name(host.plan)) == "enabled" and
-                        host.run("systemctl", "--user", "is-active", unit_name(host.plan)) == "active",
-                        "readiness_outside_prepared_window")
+                        and args.cutover == host.plan["cutover"], "readiness_outside_prepared_window")
+                heartbeat(host, unit_name(host.plan))
                 host.write("remote-ready.json", {"cutover": args.cutover, "target": host.plan["target"]})
             elif args.action == "cancel":
                 guard.cancel()
+            elif args.action == "cleanup":
+                require(guard.status()["phase"] in TERMINAL, "deployment_still_recovering")
+                name = unit_name(host.plan)
+                require(desktop(host.run) == host.plan["desktop"], "desktop_or_manager_replaced")
+                status = unit_status(host.run, name)
+                if status.get("LoadState") != "not-found":
+                    require(status.get("Transient") == "yes", "unexpected_guard_unit")
+                    if status.get("ActiveState") in {"active", "activating"} and int(status.get("MainPID") or "0"):
+                        current_worker(host, name, startup=False)
+                    host.run("systemctl", "--user", "stop", name)
             elif args.action == "run":
-                require(os.environ.get("INVOCATION_ID") and os.environ.get("WATCHDOG_USEC"),
-                        "independent_supervisor_required")
                 verify_supervisor_checkout(host.plan["target"])
                 run_guard(host, guard)
             elif args.action == "launch":
-                require(bool(os.environ.get("INVOCATION_ID")), "independent_launcher_required")
+                current_worker(host, host.unit(args.mode) + ".service", startup=True, launcher=True)
                 phase = guard.status()["phase"]
                 require(phase == ("cutover" if args.mode == "target" else "rolling_back"),
                         "launch_outside_expected_phase")
@@ -214,6 +216,11 @@ def main():
             result = deadlines(guard.status())
         print(json.dumps(result, sort_keys=True))
     except MaintenanceError as error:
+        if args.action == "run":
+            # Invalid session/unit or immutable checkout drift cannot be
+            # repaired by restarting a supervisor in the wrong environment.
+            print(str(error), file=sys.stderr)
+            raise SystemExit(78) from None
         raise SystemExit(str(error)) from None
     except (OSError, sqlite3.Error, subprocess.SubprocessError, AcceptanceError, KeyError, ValueError) as error:
         raise SystemExit(type(error).__name__) from None

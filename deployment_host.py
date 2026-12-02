@@ -272,6 +272,10 @@ class HostMaintenance:
             require(self.checks.probe(name) == "absent", "unowned_or_remaining_listener")
 
     def quiesce(self):
+        if not self.fixture:
+            from deployment_systemd import desktop
+
+            require(desktop(self.run) == self.plan["desktop"], "desktop_or_manager_replaced")
         if not self.handoff_quiet():
             return False
         self.write("stopping.json", {"time": stamp()})
@@ -326,7 +330,12 @@ class HostMaintenance:
         if not all(self.registry.owned(n) and self.checks.probe(n) == "ready" for n in SERVICES):
             active = self.run("systemctl", "--user", "show", unit + ".service", "-p", "ActiveState", "--value")
             require(active != "activating", "launcher_busy")
-            if active not in ("inactive", "failed", ""):
+            if active == "failed":
+                require(self.run("systemctl", "--user", "show", unit + ".service",
+                                 "-p", "Transient", "--value") == "yes"
+                        and not any(self.registry.owned(n) for n in SERVICES), "failed_launcher_not_clear")
+                self.run("systemctl", "--user", "reset-failed", unit + ".service")
+            elif active not in ("inactive", ""):
                 require(active == "active", "launcher_state")
                 # Do not stop a launcher cgroup if any managed service is alive.
                 for name in SERVICES:
@@ -334,7 +343,7 @@ class HostMaintenance:
                         require(self.registry.stop(name), "partial_launch_stop_failed")
                 require(not any(self.registry.owned(n) for n in SERVICES), "partial_launch")
                 self.run("systemctl", "--user", "stop", unit + ".service")
-            self.run("systemd-run", "--user", "--quiet", "--unit=" + unit,
+            self.run("systemd-run", "--user", "--quiet", "--unit=" + unit, "--slice=app.slice",
                      "--property=Type=oneshot", "--property=RemainAfterExit=yes", "--property=TimeoutStartSec=45",
                      sys.executable, "-B", str(Path(__file__).with_name("deployment_supervisor.py")),
                      "launch", str(self.directory), mode, timeout=50)

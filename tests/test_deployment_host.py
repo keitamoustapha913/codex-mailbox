@@ -13,7 +13,8 @@ import unittest
 from deployment_acceptance import Acceptance
 from deployment_guard import Guard
 from deployment_host import FILES, SERVICES, HostMaintenance, MaintenanceError
-from deployment_supervisor import deadlines, unit_text
+from deployment_supervisor import deadlines
+from deployment_systemd import guard_options
 from mailbox_processes import ProcessRegistry
 
 
@@ -183,10 +184,11 @@ class HostTests(unittest.TestCase):
         challenge = self.state.exchange(self.target, self.family)["challenge"]
         self.state.exchange(self.target, self.family, challenge, self.cutover)
         self.assertEqual(guard.step(), "accepted")
-        unit = unit_text(self.host.directory)
-        self.assertIn("WatchdogSec=110", unit)
-        self.assertIn("Restart=on-failure", unit)
-        self.assertIn("KillMode=control-group", unit)
+        unit = guard_options("fixture.service")
+        self.assertIn("--property=WatchdogSec=110", unit)
+        self.assertIn("--property=Restart=on-failure", unit)
+        self.assertIn("--property=KillMode=control-group", unit)
+        self.assertFalse(any("RuntimeMaxSec" in item for item in unit))
         self.assertIn("deadline_paris", deadlines(guard.status()))
 
     def test_timeout_uses_exact_baseline_tree_and_preserves_a_newer_row(self):

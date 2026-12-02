@@ -83,13 +83,22 @@ class Guard:
             if row["phase"] != "rolling_back":
                 db.execute("""UPDATE cutover SET phase='rolling_back', phase_deadline=?,
                            challenge=NULL WHERE id=1""", (now + self.recovery_seconds,))
+            elif row["recovery_running"]:
+                # Resume a rollback the worker already entered, even if its
+                # budget for starting a fresh attempt expired during the crash.
+                if row["recovery_restarts"] >= 3:
+                    return "operator_recovery_required"
+                db.execute("UPDATE cutover SET recovery_restarts=recovery_restarts+1 WHERE id=1")
             elif now >= row["phase_deadline"]:
                 return "operator_recovery_required"
+            db.execute("UPDATE cutover SET recovery_running=1 WHERE id=1")
         try:
             self.maintenance.restore()
-            self._check_deadline()
         except Exception:
-            # Leave the write-ahead recovery intent intact for the supervisor.
+            # This attempt finished unsuccessfully. The deadline only limits
+            # starting another attempt, not completing or verifying this one.
+            with self._row() as (db, _):
+                db.execute("UPDATE cutover SET recovery_running=0 WHERE id=1")
             return "rolling_back"
         self._phase("rolled_back")
         return "rolled_back"

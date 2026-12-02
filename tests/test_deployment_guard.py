@@ -193,3 +193,38 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.maintenance.revision.read_text(), "target")
         self.assertEqual(self.reopen().step(), "rolled_back")
         self.assertEqual(self.maintenance.revision.read_text(), "baseline")
+
+    def test_interrupted_rollback_resumes_even_after_attempt_budget_expires(self):
+        self.maintenance.quiet = True
+        self.assertEqual(self.guard.step(), "remote")
+        self.now += 900
+        self.maintenance.crash = "restore"
+        with self.assertRaises(Interrupted):
+            self.guard.step()
+        self.now += 61
+        self.maintenance.crash = None
+        self.assertEqual(self.reopen().step(), "rolled_back")
+
+    def test_repeated_rollback_worker_crashes_escalate_without_redeployment(self):
+        self.maintenance.quiet = True
+        self.assertEqual(self.guard.step(), "remote")
+        self.now += 900
+        self.maintenance.crash = "restore"
+        for _ in range(4):
+            with self.assertRaises(Interrupted):
+                self.reopen().step()
+        self.assertEqual(self.reopen().step(), "operator_recovery_required")
+        self.assertEqual(self.maintenance.calls.count("install"), 1)
+
+    def test_completed_rollback_is_verified_even_if_attempt_crosses_retry_deadline(self):
+        self.maintenance.quiet = True
+        self.assertEqual(self.guard.step(), "remote")
+        self.now += 900
+        original = self.maintenance.restore
+
+        def restore():
+            self.now += 61
+            original()
+
+        self.maintenance.restore = restore
+        self.assertEqual(self.reopen().step(), "rolled_back")

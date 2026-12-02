@@ -77,7 +77,8 @@ class Acceptance:
             db.execute("""CREATE TABLE cutover (
                 id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, cutover TEXT NOT NULL,
                 family TEXT NOT NULL, challenge TEXT, opened REAL, deadline REAL, received REAL,
-                received_family TEXT, phase TEXT NOT NULL, phase_deadline REAL, wait_deadline REAL, boot TEXT, elapsed REAL
+                received_family TEXT, phase TEXT NOT NULL, phase_deadline REAL, wait_deadline REAL, boot TEXT, elapsed REAL,
+                recovery_running INTEGER NOT NULL DEFAULT 0, recovery_restarts INTEGER NOT NULL DEFAULT 0
             )""")
             db.execute("INSERT INTO cutover (id, revision, cutover, family, phase) VALUES (1, ?, ?, ?, 'prepared')",
                        (revision, cutover, ":".join(sorted(families))))
