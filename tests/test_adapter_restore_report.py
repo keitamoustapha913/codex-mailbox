@@ -174,7 +174,7 @@ class RestoreReportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_history_bound_requires_review_and_does_not_resubmit(self):
         self.journal.update(self.task, state="queued", turn_id=None, user_item_id=None)
-        with patch("adapter.dispatcher.find_user_items", side_effect=HistoryLimit("fixture limit")):
+        with patch("adapter.dispatcher.scan_history", side_effect=HistoryLimit("fixture limit")):
             await self.dispatcher.cycle(self.link, self.server)
         self.assertEqual(self.journal.get(self.task)["recovery_state"], "history_scan_limit")
         self.assertEqual(self.server.sent, 1)

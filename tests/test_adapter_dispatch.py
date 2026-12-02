@@ -50,6 +50,9 @@ class TestServer:
             return {"thread": {"id": self.link.thread_id, "cwd": self.link.cwd, "status": self.thread_status}}
         if method == "thread/queue/list":
             return {"data": self.queued, "nextCursor": None}
+        if method == "thread/items/read":
+            return {"data": [row for row in self.items
+                             if row["turnId"] == params["turnId"] and row["item"]["id"] in params["itemIds"]]}
         if method == "thread/items/list":
             selected = params.get("turnId")
             return {"data": [item for item in self.items if selected is None or item["turnId"] == selected],

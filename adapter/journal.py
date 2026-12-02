@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -156,6 +157,10 @@ class Journal:
                     recovery_state TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS history_scans (
+                    task_id TEXT PRIMARY KEY REFERENCES dispatches(task_id) ON DELETE CASCADE,
+                    checkpoint TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS health (
                     session_id TEXT PRIMARY KEY REFERENCES links(session_id) ON DELETE CASCADE,
@@ -350,6 +355,22 @@ class Journal:
                 raise KeyError(task_id)
             row = connection.execute("SELECT * FROM dispatches WHERE task_id = ?", (task_id,)).fetchone()
             return dict(row)
+
+    def history_scan(self, task_id):
+        with self._connect() as connection:
+            row = connection.execute("SELECT checkpoint FROM history_scans WHERE task_id=?", (task_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_history_scan(self, task_id, checkpoint):
+        with self._connect() as connection:
+            if checkpoint is None:
+                connection.execute("DELETE FROM history_scans WHERE task_id=?", (task_id,))
+            else:
+                connection.execute(
+                    "INSERT INTO history_scans VALUES (?, ?) ON CONFLICT(task_id) "
+                    "DO UPDATE SET checkpoint=excluded.checkpoint",
+                    (task_id, json.dumps(checkpoint, separators=(",", ":"))),
+                )
 
     def dispatches(self, states: tuple[str, ...] | None = None, limit: int = 100) -> list[dict[str, Any]]:
         if limit < 0:

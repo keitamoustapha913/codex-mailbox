@@ -32,6 +32,41 @@ or an accepted but now missing queue entry yields a recovery-required
 reason and never authorizes resubmission. An explicit RPC rejection
 is still handled as rejected and does not by itself authorize a retry.
 
+## Automatic task correlation
+
+The queue acknowledgment identifies a submission. It does not provide the
+Codex turn or persisted user-item ID. The supported App Server versions
+offer an exact `thread/items/read` lookup with both of those IDs, but no
+history lookup by client-message ID alone.
+
+The adapter point-reads established user-item IDs and retains a
+turn-scoped uniqueness check before publishing a result. A matching live
+notification and point read can record an early candidate. The candidate
+does not authorize publishing a report. Discovery without a known turn
+checks the ascending item history for all matches before promoting the
+exact turn and user-item IDs.
+
+The adapter stores private, per-task cursor checkpoints in the existing
+adapter database. It records cursor and identity metadata, without
+message or report text. Each slice checks at most eight new pages within
+three seconds, plus bounded frontier checks within that interval. Later
+polls and adapter restarts revalidate the re-read head and cursor boundary.
+The saved rollout identity and hash guard the bytes already observed.
+Byte-identical appends between slices can retain progress. A change
+during a slice can defer its progress, and a rewrite, rotation, or
+invalid cursor discards the checkpoint's scan position. Histories that
+exceed the 2,048-page or rollout size bounds, or repeatedly invalidate
+the cursor or fail to make progress, still require review. No incomplete scan authorizes
+resubmission or provides evidence that the task is missing.
+
+This applies to thread-wide automatic discovery. Separate lookups of
+turn metadata and final-response candidates keep their existing bounds.
+The App Server cursor does not supply an atomic history snapshot. Very
+old turns, unavailable or changing projections, or sustained writes can
+still defer recovery. Report publication continues to require strict saved
+assistant provenance. Owner-attested recovery retains its separate
+evidence and approval checks.
+
 ## Automatic capture diagnostics
 
 The adapter records a fixed reason code in its private dispatch journal when

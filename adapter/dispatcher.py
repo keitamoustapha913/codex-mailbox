@@ -4,6 +4,7 @@ import asyncio
 import re
 
 from mailbox_store import MailboxError
+from .history_scan import advance as scan_history, read_item
 from .provenance import EvidenceError, EvidenceReason, saved_final
 from .recovery import HistoryLimit, ObservedTask, final_items, find_user_items, queue_entries, read_turn
 from .rpc_client import RpcError
@@ -130,6 +131,10 @@ class Dispatcher:
             observed.missing_since = None
         if len(queued) > 1:
             return self.review_required(link, task, "duplicate_queue_entries")
+        if queued:
+            queue_id = queued[0].get("id")
+            if not isinstance(queue_id, str) or not queue_id or dispatch["queue_id"] not in (None, queue_id):
+                return self.review_required(link, task, "conflicting_queue_identity")
 
         recorded_turn = dispatch["turn_id"]
         if len(queued) == 1 and dispatch["state"] == "queued" and not recorded_turn and not observed.user_items:
@@ -139,10 +144,30 @@ class Dispatcher:
                     self.mailbox.adapter_update(link.session_id, task_id, "queued")
                 return "queued"
 
+        recorded_item = dispatch["user_item_id"]
+        exact_lookup = bool(recorded_turn and recorded_item)
         try:
-            matches = await find_user_items(client, link.thread_id, task_id, observed, recorded_turn)
+            if exact_lookup:
+                item = await read_item(client, link.thread_id, recorded_turn, recorded_item)
+                if item is not None and (item.get("type"), item.get("clientId")) != ("userMessage", task_id):
+                    return self.review_required(link, task, "conflicting_turn_identity")
+                matches = set(observed.user_items)
+                if item is not None:
+                    matches.add((recorded_turn, recorded_item))
+                elif matches == {(recorded_turn, recorded_item)}:
+                    # An event cannot stand in for a previously recorded persisted item.
+                    matches.clear()
+            elif recorded_turn:
+                matches = await find_user_items(client, link.thread_id, task_id, observed, recorded_turn)
+            elif not rollout:
+                # A non-persisted thread has no source generation to which to bind a cursor.
+                matches = await find_user_items(client, link.thread_id, task_id, observed)
+            else:
+                matches = await scan_history(client, self.journal, dispatch, rollout, observed.user_items)
         except HistoryLimit:
             return self.review_required(link, task, "history_scan_limit")
+        if matches is None:
+            return task["status"]
         if len(matches) > 1:
             return self.review_required(link, task, "duplicate_user_items")
         if matches:
@@ -152,18 +177,26 @@ class Dispatcher:
                 dispatch["user_item_id"] and dispatch["user_item_id"] != item_id
             ):
                 return self.review_required(link, task, "conflicting_turn_identity")
-            self.journal.update(task_id, turn_id=turn_id, user_item_id=item_id)
-            turn = await read_turn(client, link.thread_id, turn_id, observed)
-            if turn is None:
-                return self.review_required(link, task, "turn_not_visible")
-            if queued and turn["status"] in TERMINAL:
-                return self.review_required(link, task, "completed_turn_still_queued")
+            if (recorded_turn, recorded_item) != (turn_id, item_id):
+                self.journal.update(task_id, turn_id=turn_id, user_item_id=item_id)
+                self.journal.save_history_scan(task_id, None)
+            try:
+                turn = await read_turn(client, link.thread_id, turn_id, observed)
+                if turn is None:
+                    return self.review_required(link, task, "turn_not_visible")
+                if queued and turn["status"] in TERMINAL:
+                    return self.review_required(link, task, "completed_turn_still_queued")
+                if exact_lookup and turn["status"] in TERMINAL:
+                    # Keep the existing turn-scoped uniqueness check at publication.
+                    final_matches = await find_user_items(client, link.thread_id, task_id, observed, turn_id)
+                    if final_matches != {(turn_id, item_id)}:
+                        return self.review_required(link, task, "duplicate_user_items" if len(final_matches) > 1
+                                                    else "conflicting_turn_identity")
+            except HistoryLimit:
+                return self.review_required(link, task, "history_scan_limit")
             return await self.update_from_turn(link, client, task, turn, observed, thread_status, rollout)
 
         if queued:
-            queue_id = queued[0].get("id")
-            if not isinstance(queue_id, str) or (dispatch["queue_id"] and dispatch["queue_id"] != queue_id):
-                return self.review_required(link, task, "conflicting_queue_identity")
             self.journal.update(task_id, state="queued", queue_id=queue_id, recovery_state=None)
             self.mailbox.adapter_update(link.session_id, task_id, "queued")
             return "queued"
@@ -172,6 +205,13 @@ class Dispatcher:
                 and not recorded_turn):
             if thread_status["type"] in BLOCKED_THREAD_STATES:
                 return "waiting_for_thread"
+            # Recheck the live queue after history exhaustion, since the scan can span many polls.
+            if await queue_entries(client, link.thread_id, task_id):
+                return task["status"]
+            observed.drain(client.events)
+            if observed.user_items:
+                return task["status"]
+            self.journal.save_history_scan(task_id, None)
             return await self.submit(link, client, task, observed)
         if observed.wait_for_history(bool(dispatch["queue_id"] or recorded_turn)):
             return task["status"]
