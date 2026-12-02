@@ -5,11 +5,14 @@ import re
 
 from mailbox_store import MailboxError
 from .history_scan import advance as scan_history, read_item
-from .provenance import EvidenceError, EvidenceReason, saved_final
+from .provenance import EvidenceError, EvidenceReason, local_final
 from .recovery import HistoryLimit, ObservedTask, final_items, find_user_items, queue_entries, read_turn
 from .rpc_client import RpcError
 
 FINAL_EVIDENCE_REASONS = {*EvidenceReason, "history_scan_limit", "missing_or_ambiguous_final"}
+# Existing trust-policy holds may have an exact reviewed manual recovery digest.
+# Updating the normal capture policy does not replay those historical holds.
+LEGACY_TRUST_HOLDS = {EvidenceReason.TRUST_REJECTED, "missing_or_ambiguous_final"}
 TERMINAL = {"completed", "failed", "interrupted"}
 BLOCKED_THREAD_STATES = {"notLoaded", "systemError"}
 CREDENTIAL_MARKERS = re.compile(
@@ -87,6 +90,8 @@ class Dispatcher:
                 return "idle"
 
         dispatch = self.journal.ensure_dispatch(link, task["task_id"])
+        if dispatch["state"] == "recovery_required" and dispatch["recovery_state"] in LEGACY_TRUST_HOLDS:
+            return "recovery_required"
         if dispatch["state"] == "claimed":
             if task["dispatch_attempted"] or task["status"] != "claimed":
                 # A missing or replaced journal cannot make a prior write safe to repeat.
@@ -249,7 +254,7 @@ class Dispatcher:
             if persisted is None:
                 return self.final_review_required(link, task, EvidenceReason.COMPLETION_UNAVAILABLE)
             finals = await final_items(client, link.thread_id, turn["id"], observed)
-            item = await asyncio.to_thread(saved_final, rollout, link.thread_id, persisted, finals)
+            item = await asyncio.to_thread(local_final, rollout, link.thread_id, persisted, finals)
         except EvidenceError as exc:
             return self.final_review_required(link, task, exc.reason)
         except HistoryLimit:
@@ -261,7 +266,7 @@ class Dispatcher:
         self.journal.update(task_id, final_item_id=item["id"])
         try:
             self.mailbox.adapter_update(link.session_id, task_id, "completed", report=item["text"],
-                                        recovered=task["status"] == "recovery_required")
+                                        suppress_notification=task["status"] == "recovery_required")
         except MailboxError:
             return self.review_required(link, task, "final_report_rejected")
         self.journal.update(task_id, state="completed", recovery_state=None)

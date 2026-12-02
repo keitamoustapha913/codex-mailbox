@@ -15,6 +15,7 @@ MAX_LINE_BYTES = 8 * 1024 * 1024
 
 class EvidenceReason(StrEnum):
     TRUST_REJECTED = "saved_rollout_trust_rejected"
+    INVALID_PATH = "saved_rollout_invalid_path"
     UNSTABLE = "saved_rollout_unstable"
     INVALID = "saved_history_invalid"
     COMPLETION_UNAVAILABLE = "saved_completion_unavailable"
@@ -60,18 +61,29 @@ def _source_path(path, codex_home, turn):
             "The exact turn has no saved completion.",
             EvidenceReason.COMPLETION_UNAVAILABLE,
         )
+    return _rollout_path(path, codex_home, EvidenceReason.TRUST_REJECTED)
+
+
+def _rollout_path(path, codex_home, invalid_path):
     if not isinstance(path, (str, Path)):
         raise EvidenceError("The App Server did not supply a saved rollout.")
     home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
     source = Path(path)
-    if not source.is_absolute() or source.resolve() != source or not any(
+    if not source.is_absolute() or not any(
         source.is_relative_to(home / name) for name in ("sessions", "archived_sessions")
-    ):
+    ) or not _canonical_rollout(source):
         raise EvidenceError(
-            "The saved rollout path is outside private Codex history.",
-            EvidenceReason.TRUST_REJECTED,
+            "The saved rollout path is outside the configured Codex history.",
+            invalid_path,
         )
     return source
+
+
+def _canonical_rollout(source):
+    try:
+        return source.resolve() == source
+    except (OSError, RuntimeError):
+        return False
 
 
 def _match_item(candidates, final_id, text):
@@ -213,17 +225,56 @@ def saved_final(path, thread_id, turn, candidates, *, codex_home=None):
     return _match_item(candidates, final_id, text)
 
 
-def _completed_message(stream, thread_id, turn, *, transcript=None):
+def local_final(path, thread_id, turn, candidates, *, codex_home=None):
+    """Match the bound local history without independently authenticating its author."""
+    if turn.get("status") != "completed" or (
+        turn.get("completedAt") is not None and type(turn["completedAt"]) is not int
+    ):
+        raise EvidenceError("The exact turn is not completed.", EvidenceReason.COMPLETION_UNAVAILABLE)
+    try:
+        source = _rollout_path(path, codex_home, EvidenceReason.INVALID_PATH)
+        with _open_rollout(source) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise EvidenceError("The saved rollout is not a regular file.", EvidenceReason.INVALID_PATH)
+            if info.st_size > MAX_ROLLOUT_BYTES:
+                raise EvidenceError("The saved rollout exceeds the evidence scan limit.")
+            prefix = _Prefix(stream, info.st_size)
+            final_id, text = _completed_message(prefix, thread_id, turn, local=True)
+            # Verify only the bytes read at open. An unrelated append does not
+            # change this snapshot, and chmod does not change response bytes.
+            with _open_rollout(source) as current:
+                for_read = os.fstat(current.fileno())
+                if (prefix.left or for_read.st_size < info.st_size
+                        or (for_read.st_dev, for_read.st_ino) != (info.st_dev, info.st_ino)
+                        or _prefix_hash(current, info.st_size) != prefix.digest.digest()):
+                    raise EvidenceError("The saved rollout prefix changed.", EvidenceReason.UNSTABLE)
+                end = os.fstat(current.fileno())
+                with _open_rollout(source) as last:
+                    bound = os.fstat(last.fileno())
+                if ((bound.st_dev, bound.st_ino) != (info.st_dev, info.st_ino)
+                        or bound.st_size < info.st_size or end.st_size < for_read.st_size):
+                    raise EvidenceError("The saved rollout changed during verification.", EvidenceReason.UNSTABLE)
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError):
+        raise EvidenceError("The saved Codex evidence is unavailable or malformed.") from None
+    return _match_item(candidates, final_id, text)
+
+
+def _completed_message(stream, thread_id, turn, *, transcript=None, local=False):
     size = 0
     active = False
     started = False
     completion = None
+    completed = False
     assistant = []
     while line := stream.readline(MAX_LINE_BYTES + 1):
         size += len(line)
         if len(line) > MAX_LINE_BYTES or size > MAX_ROLLOUT_BYTES:
             raise EvidenceError("The saved rollout exceeds the evidence scan limit.")
         if not line.endswith(b"\n"):
+            if local and completed:
+                # An unrelated writer may still be writing the next JSONL row.
+                break
             raise EvidenceError("The saved rollout ends in a partial JSONL record.")
         row = json.loads(line)
         payload = row["payload"]
@@ -249,27 +300,36 @@ def _completed_message(stream, thread_id, turn, *, transcript=None):
             if event == "turn_aborted":
                 raise EvidenceError("The saved turn was aborted.")
             if event == "task_complete":
-                if not active or payload.get("completed_at") != turn["completedAt"]:
+                completed_at = turn.get("completedAt") if local else turn["completedAt"]
+                if not active or (completed_at is not None and payload.get("completed_at") != completed_at):
                     raise EvidenceError(
                         "The saved completion does not match the protocol turn.",
                         EvidenceReason.CORRELATION_MISMATCH,
                     )
                 completion = payload.get("last_agent_message")
+                completed = True
                 active = False
         elif active and kind == "response_item" and event == "message" and (
             payload.get("role"), payload.get("phase")
         ) == ("assistant", "final_answer"):
             content = payload.get("content")
-            if payload.get("status") != "completed" or not isinstance(payload.get("id"), str) or not (
+            allowed_statuses = (None, "completed") if local else ("completed",)
+            if payload.get("status") not in allowed_statuses or not (
+                isinstance(payload.get("id"), str) and payload["id"]
+            ) or not (
                 isinstance(content, list) and content and all(
                     part.get("type") == "output_text" and isinstance(part.get("text"), str) for part in content
                 )
             ):
                 raise EvidenceError("The saved assistant item is incomplete or malformed.")
             assistant.append((payload["id"], "".join(part["text"] for part in content)))
-    if len(assistant) != 1 or not completion or assistant[0][1] != completion:
+    if len(assistant) != 1 or not completed or not assistant[0][1]:
         raise EvidenceError(
-            "The exact turn has no unique assistant message matching its completion.",
-            EvidenceReason.MISSING_FINAL,
+            "The exact turn has no unique completed assistant message.", EvidenceReason.MISSING_FINAL,
+        )
+    if (not local or completion is not None) and assistant[0][1] != completion:
+        raise EvidenceError(
+            "The assistant item conflicts with the saved completion.",
+            EvidenceReason.CORRELATION_MISMATCH if local else EvidenceReason.MISSING_FINAL,
         )
     return assistant[0]

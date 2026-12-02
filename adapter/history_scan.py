@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import stat
 
-from .provenance import MAX_ROLLOUT_BYTES, _identity, _open_rollout
+from .provenance import (
+    MAX_ROLLOUT_BYTES, EvidenceError, EvidenceReason, _identity, _open_rollout, _prefix_hash, _rollout_path,
+)
 from .recovery import HistoryLimit, PAGE_LIMIT
 from .rpc_client import RpcError
 
@@ -29,16 +31,14 @@ class GrowingDuringRead(Exception):
 
 def history_fence(source, previous):
     """Verify a stable rollout generation or a byte-identical old prefix."""
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
-    if not source.is_absolute() or source.resolve() != source or not any(
-        source.is_relative_to(home / name) for name in ("sessions", "archived_sessions")
-    ):
-        raise HistoryLimit("A trusted saved history path is unavailable for resumable scanning.")
+    try:
+        source = _rollout_path(source, None, EvidenceReason.INVALID_PATH)
+    except EvidenceError:
+        raise HistoryLimit("A bound saved history path is unavailable for resumable scanning.") from None
     with _open_rollout(source) as stream:
         info = os.fstat(stream.fileno())
         signature = list(_identity(info))
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o002 or info.st_size > MAX_ROLLOUT_BYTES):
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ROLLOUT_BYTES:
             raise HistoryLimit("The rollout identity or size cannot support resumable scanning.")
         if previous and signature == previous["stat"]:
             digest = previous["sha256"]
@@ -46,7 +46,7 @@ def history_fence(source, previous):
             old_size = 0
             if previous:
                 old_size = previous["stat"][6]
-                if signature[:6] != previous["stat"][:6] or info.st_size <= old_size:
+                if signature[:2] != previous["stat"][:2] or info.st_size < old_size:
                     raise ChangedHistory
             hasher = sha256()
             remaining = info.st_size
@@ -63,15 +63,25 @@ def history_fence(source, previous):
                     if not prefix and hasher.hexdigest() != previous["sha256"]:
                         raise ChangedHistory
             digest = hasher.hexdigest()
-        end = list(_identity(os.fstat(stream.fileno())))
         with _open_rollout(source) as reopened:
             current = list(_identity(os.fstat(reopened.fileno())))
-        if end != current or end[:6] != signature[:6] or end[6] < signature[6]:
-            raise ChangedHistory
-        if end != signature:
-            if end[6] == signature[6]:
+            if current[:2] != signature[:2] or current[6] < signature[6]:
                 raise ChangedHistory
-            raise GrowingDuringRead
+            if current[6] > signature[6]:
+                raise GrowingDuringRead
+            if current != signature:
+                try:
+                    confirmed = _prefix_hash(reopened, info.st_size).hex()
+                except EvidenceError:
+                    raise ChangedHistory from None
+                if confirmed != digest:
+                    raise ChangedHistory
+                end = os.fstat(reopened.fileno())
+                if end.st_size < info.st_size:
+                    raise ChangedHistory
+                if end.st_size > info.st_size:
+                    raise GrowingDuringRead
+            signature = current
         return {"stat": signature, "sha256": digest}
 
 
@@ -203,7 +213,8 @@ async def advance(client, journal, dispatch, rollout, live_items):
                 boundary = [cursor, signature]
                 matches = page_matches
                 cursor = following
-            if await asyncio.to_thread(history_fence, source, start) != start:
+            end = await asyncio.to_thread(history_fence, source, start)
+            if end["stat"][6] != start["stat"][6]:
                 # The old checkpoint still fences a prefix. Retry against the new extent.
                 raise GrowingDuringRead
     except ChangedHistory:

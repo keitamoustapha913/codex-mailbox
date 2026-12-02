@@ -63,19 +63,49 @@ This applies to thread-wide automatic discovery. Separate lookups of
 turn metadata and final-response candidates keep their existing bounds.
 The App Server cursor does not supply an atomic history snapshot. Very
 old turns, unavailable or changing projections, or sustained writes can
-still defer recovery. Report publication continues to require strict saved
-assistant provenance. Owner-attested recovery retains its separate
+still defer recovery. Ordinary report publication uses the linked local
+history policy below. Owner-attested recovery retains its separate
 evidence and approval checks.
+
+## Ordinary local report acceptance
+
+The adapter treats the histories of already linked local Codex sessions
+as trusted by the local owner. This is `local_trusted` evidence with
+`not_independently_authenticated` history authorship. Protocol projections
+may read the same rollout. Someone with local write access could have
+changed that history before capture.
+
+The adapter opens the actual App Server rollout within the configured
+Codex history roots without following symlinks. It verifies the bound
+thread, exact client, user item and completed turn, then matches one typed
+assistant final to the projected ID and exact text. A projected tool
+output cannot supply that typed assistant record. A recorded completion
+summary, when supplied, must agree. Rechecking the bounded prefix detects
+replacement, truncation and inconsistent bytes. Unrelated appends,
+an open writer, ownership and writable mode bits are not rejection
+conditions for ordinary capture. An unfinished trailing record outside
+the already completed target can wait for its writer. An incomplete
+target record cannot establish a report.
+
+No per-task approval is needed for ordinary capture. Existing legacy
+strict-trust holds remain available for explicit historical recovery
+with their original reason and evidence digest. A later automatic retry
+of newly incomplete evidence can publish a verified report without
+replaying a notification. Reports still pass existing size, encoding
+and likely-credential checks before exposure through the mailbox API.
+The external socket, OAuth, database and notification boundaries continue
+to apply.
 
 ## Automatic capture diagnostics
 
 The adapter records a fixed reason code in its private dispatch journal when
-strict final evidence fails. The local adapter `review TASK_ID` command
+final response evidence fails. The local adapter `review TASK_ID` command
 without a decision flag reads the journal entry.
 
 | Reason | Meaning |
 | --- | --- |
-| `saved_rollout_trust_rejected` | Path, ownership, write permission, or link count failed a strict check. |
+| `saved_rollout_trust_rejected` | A historical strict-audit check rejected the source. |
+| `saved_rollout_invalid_path` | The automatic source was outside the bound history roots, used symlinks, or was not a regular file. |
 | `saved_rollout_unstable` | Verification detected a rewrite, replacement, truncation, or inconsistent capture. |
 | `saved_history_invalid` | Required source data was unavailable, malformed, incomplete, or above the source size bound. |
 | `saved_completion_unavailable` | The exact turn did not have a persisted completed record. |
@@ -107,7 +137,7 @@ links, path substitutions, incomplete records, ambiguity and conflicting
 results remain stop conditions. An append can trigger a bounded retry
 when the captured prefix still matches. If the file never settles during
 the checked reads, even legitimate active work can defer recovery. The
-strict recovery and unattended capture paths retain their existing checks.
+strict manual recovery retains its existing checks.
 
 The option separates four questions.
 

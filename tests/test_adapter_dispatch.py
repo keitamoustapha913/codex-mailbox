@@ -181,9 +181,9 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mailbox.get_report(task)["report"], "Original assistant message")
         self.assertEqual(self.server.sent, 1)
 
-    async def test_writable_rollouts_have_a_durable_trust_rejection(self):
-        for tool_count in (2, 3):
-            with self.subTest(tool_count=tool_count):
+    async def test_local_completed_reports_under_shared_history_permissions(self):
+        for tool_count, mode in ((2, 0o664), (3, 0o664), (0, 0o666)):
+            with self.subTest(tool_count=tool_count, mode=oct(mode)):
                 link, server = self.create_link("Synthetic incident")
                 task = self.enqueue(link)
                 await self.dispatcher.cycle(link, server)
@@ -192,20 +192,52 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
                     label = f"tool-{index}"
                     server.save("response_item", type="function_call_output", call_id=label)
                     server.items.append({"turnId": turn, "item": {
-                        "type": "agentMessage", "id": label, "phase": "final_answer",
-                        "text": "Untrusted tool output",
+                        "type": "agentMessage", "id": label, "phase": "final_answer", "text": "Tool output",
                     }})
                 server.finish(turn, "completed", "Original report")
-                server.rollout.chmod(0o664)
-                with server.rollout.open("ab"):
-                    self.assertEqual(await self.dispatcher.cycle(link, server), "recovery_required")
+                server.rollout.parent.chmod(0o775)
+                server.rollout.chmod(mode)
+                server.start("unrelated-interactive-turn")
+                with server.rollout.open("ab", buffering=0) as writer:
+                    writer.write(b'{"type":"response_item","payload":')
+                    self.assertEqual(await self.dispatcher.cycle(link, server), "completed")
+                    writer.write(b'{"type":"message","role":"assistant"}}\n')
                 reopened = Journal(self.journal.path)
-                self.assertEqual(reopened.get(task)["recovery_state"], "saved_rollout_trust_rejected")
-                self.assertIsNone(reopened.get(task)["final_item_id"])
-                self.assertFalse(self.mailbox.get_report(task)["ready"])
+                self.assertEqual(reopened.get(task)["state"], "completed")
+                self.assertEqual(self.mailbox.get_report(task)["report"], "Original report")
                 self.assertEqual(server.sent, 1)
+                self.assertNotIn("thread/resume", server.socket)
                 with self.mailbox.connect() as db:
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM notification_completion_intents").fetchone()[0], 0)
+
+    async def test_active_writer_can_append_during_final_read(self):
+        task = self.enqueue(self.link)
+        await self.dispatcher.cycle(self.link, self.server)
+        turn = self.server.start(task)
+        await self.dispatcher.cycle(self.link, self.server)
+        self.server.finish(turn, "completed", "Original report")
+        parser = provenance._completed_message
+
+        def parse_and_append(*args, **kwargs):
+            result = parser(*args, **kwargs)
+            self.server.save("event_msg", type="task_started", turn_id="unrelated")
+            return result
+
+        with patch.object(provenance, "_completed_message", side_effect=parse_and_append):
+            self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "completed")
+        self.assertEqual(self.mailbox.get_report(task)["report"], "Original report")
+
+    async def test_prior_trust_rejection_is_not_replayed_as_new_work(self):
+        task = self.enqueue(self.link)
+        await self.dispatcher.cycle(self.link, self.server)
+        turn = self.server.start(task)
+        await self.dispatcher.cycle(self.link, self.server)
+        self.server.finish(turn, "completed", "Historical response")
+        self.mailbox.adapter_update(self.link.session_id, task, "recovery_required")
+        self.journal.update(task, state="recovery_required", recovery_state="saved_rollout_trust_rejected")
+        self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "recovery_required")
+        self.assertFalse(self.mailbox.get_report(task)["ready"])
+        self.assertEqual(self.server.sent, 1)
 
     async def test_retry_preserves_the_legacy_recovery_reason_bound_to_approval(self):
         task = self.enqueue(self.link)
@@ -229,6 +261,86 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "recovery_required")
         self.assertEqual(self.journal.get(task)["recovery_state"], "saved_history_invalid")
 
+    async def test_incomplete_target_can_settle_and_publish_without_replay(self):
+        from notification_store import NotificationStore
+
+        task = self.enqueue(self.link)
+        await self.dispatcher.cycle(self.link, self.server)
+        turn = self.server.start(task)
+        await self.dispatcher.cycle(self.link, self.server)
+        self.server.finish(turn, "completed", "Original report")
+        path = self.server.rollout
+        path.chmod(0o664)
+        path.write_bytes(path.read_bytes()[:-1])
+        self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "recovery_required")
+        self.assertEqual(self.journal.get(task)["recovery_state"], "saved_history_invalid")
+        self.assertFalse(self.mailbox.get_report(task)["ready"])
+        with path.open("ab") as writer:
+            writer.write(b"\n")
+
+        store = NotificationStore(self.mailbox.database)
+        store.set_enabled(True)
+        restarted = Dispatcher(Mailbox(self.mailbox.database), Journal(self.journal.path))
+        with patch.object(NotificationStore, "capture_completion_intent", wraps=store.capture_completion_intent) as capture:
+            self.assertEqual(await restarted.cycle(self.link, self.server), "completed")
+        capture.assert_not_called()
+        self.assertEqual(self.mailbox.get_report(task)["report"], "Original report")
+        self.assertEqual(self.server.sent, 1)
+
+    async def test_local_capture_refuses_conflicts_and_unrelated_final_candidates(self):
+        for scenario, reason in (
+            ("other_thread", "saved_final_correlation_mismatch"),
+            ("other_turn", "saved_final_missing_or_ambiguous"),
+            ("wrong_client", "conflicting_turn_identity"),
+            ("other_path", "saved_rollout_invalid_path"),
+            ("projected_text_mismatch", "saved_final_correlation_mismatch"),
+            ("ambiguous", "saved_final_missing_or_ambiguous"),
+            ("duplicate_raw", "saved_final_missing_or_ambiguous"),
+            ("incomplete", "saved_history_invalid"),
+            ("secret_marker", "final_may_contain_credentials"),
+        ):
+            with self.subTest(scenario=scenario):
+                link, server = self.create_link(scenario)
+                task = self.enqueue(link)
+                await self.dispatcher.cycle(link, server)
+                turn = server.start(task)
+                await self.dispatcher.cycle(link, server)
+                report = "Original report"
+                if scenario == "secret_marker":
+                    report = "Synthetic example " + "sk-" + "0" * 24
+                server.finish(turn, "completed", report)
+                server.rollout.chmod(0o664)
+                raw = server.rollout.read_bytes()
+                if scenario == "other_thread":
+                    server.rollout.write_bytes(raw.replace(link.thread_id.encode(), b"wrong-thread"))
+                elif scenario == "other_turn":
+                    server.rollout.write_bytes(raw.replace(
+                        b'"type": "task_complete", "turn_id": "' + turn.encode(),
+                        b'"type": "task_complete", "turn_id": "wrong-turn',
+                    ))
+                elif scenario == "wrong_client":
+                    server.items[0]["item"]["clientId"] = "unrelated"
+                elif scenario == "other_path":
+                    # The path is not obtained from a remote prompt. Even a bad
+                    # App Server path cannot point outside the history root.
+                    outside = self.root / "other.jsonl"
+                    outside.write_bytes(raw)
+                    server.rollout = outside
+                elif scenario == "projected_text_mismatch":
+                    server.items[-1]["item"]["text"] = "Different bytes"
+                elif scenario in {"ambiguous", "duplicate_raw"}:
+                    rows = raw.splitlines(keepends=True)
+                    item = rows[-2]
+                    if scenario == "ambiguous":
+                        item = item.replace(server.items[-1]["item"]["id"].encode(), b"distinct-final")
+                    server.rollout.write_bytes(b"".join(rows[:-1] + [item, rows[-1]]))
+                elif scenario == "incomplete":
+                    server.rollout.write_bytes(raw.replace(b'"status": "completed"', b'"status": "incomplete"'))
+                self.assertEqual(await self.dispatcher.cycle(link, server), "recovery_required")
+                self.assertEqual(self.journal.get(task)["recovery_state"], reason)
+                self.assertFalse(self.mailbox.get_report(task)["ready"])
+                self.assertEqual(server.sent, 1)
+
     async def test_unstable_rollout_is_distinct_from_missing_assistant(self):
         task = self.enqueue(self.link)
         await self.dispatcher.cycle(self.link, self.server)
@@ -236,8 +348,8 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.server.finish(turn, "completed", "Original report")
         real_parser = provenance._completed_message
 
-        def parse_and_rewrite(*args):
-            result = real_parser(*args)
+        def parse_and_rewrite(*args, **kwargs):
+            result = real_parser(*args, **kwargs)
             path = self.server.rollout
             info = path.stat()
             path.write_bytes(path.read_bytes().replace(b"Original", b"Replaced"))

@@ -82,7 +82,19 @@ class NotificationCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.status()["pending"], 0)
         final = "An internal fixture report"
         server.finish(turn, "completed", final)
-        await dispatcher.cycle(link, server)
+        server.rollout.parent.chmod(0o775)
+        server.rollout.chmod(0o664)
+        # Lose the final journal write after the report/outbox transaction.
+        # Startup must reconcile the completed mailbox row without submitting again.
+        update = journal.update
+        def interrupted(task_id, **kwargs):
+            if kwargs.get("state") == "completed":
+                raise RuntimeError("Synthetic interruption after durable report")
+            return update(task_id, **kwargs)
+
+        with patch.object(journal, "update", side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError, "Synthetic interruption"):
+                await dispatcher.cycle(link, server)
         # Repeated reconciliation and new objects model a process restart.
         reopened_dispatcher = Dispatcher(Mailbox(database), Journal(journal.path))
         await reopened_dispatcher.cycle(link, server)
@@ -92,6 +104,7 @@ class NotificationCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Mailbox(database).get_report(old_task)["report"], "An earlier report")
         self.assertEqual(server.sent, 2)
         self.assertTrue(journal.get(task)["final_item_id"])
+        self.assertEqual(journal.get(task)["state"], "completed")
 
         worker = NotificationDispatcher(reopened_store, oauth, webhook, eligible_sessions=eligible_sessions)
         self.assertEqual((await worker.dispatch_once())["delivered"], 1)

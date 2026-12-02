@@ -385,7 +385,8 @@ class Mailbox:
         return dict(row)
 
     def adapter_update(
-        self, session_id: str, task_id: str, status: str, *, report: str | None = None, recovered: bool = False
+        self, session_id: str, task_id: str, status: str, *, report: str | None = None,
+        recovered: bool = False, suppress_notification: bool = False,
     ) -> dict[str, str | None]:
         require_id(session_id, "session")
         require_id(task_id, "task")
@@ -441,7 +442,7 @@ class Mailbox:
                    RETURNING task_id, session_id, status, report, created_at, updated_at""",
                 (status, report, timestamp(), session_id, task_id),
             ).fetchone()
-            if status == "completed" and not recovered:
+            if status == "completed" and not (recovered or suppress_notification):
                 # Capture a durable, audience-bounded intent in the same commit as the
                 # report. Event/outbox materialization can then be retried after a crash.
                 intent_task_id = None

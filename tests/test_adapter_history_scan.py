@@ -169,6 +169,18 @@ asyncio.run(cycle())
         self.assertEqual(self.mailbox.get_report(task)["report"],"Original synthetic final")
         self.assertEqual(self.requests.count("1"),1)
 
+    async def test_mode_change_keeps_cursor_and_accepts_bound_history(self):
+        task, _ = await self.completed(73)
+        self.server.rollout.chmod(0o666)
+        await self.dispatcher.cycle(self.link, self.server)
+        self.assertTrue(self.journal.history_scan(task)["cursor"])
+        self.server.rollout.chmod(0o664)
+        self.dispatcher = Dispatcher(self.mailbox, Journal(self.journal.path))
+        await self.finish(task)
+        self.assertEqual(self.mailbox.get_report(task)["report"], "Original synthetic final")
+        self.assertEqual(self.requests.count("1"), 1)
+        self.assertEqual(self.server.sent, 1)
+
     async def test_live_correlation_hint_is_persisted_without_authorizing_publication(self):
         task, turn = await self.completed(73)
         user = self.server.items[0]["item"]
