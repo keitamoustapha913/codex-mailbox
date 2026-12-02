@@ -81,7 +81,7 @@ class MailboxTests(unittest.TestCase):
                 self.assertEqual(self.mcp(client, "tools/call", {"name": name}).status_code, 401)
             descriptors = self.mcp(client, "tools/list", token=token).json()["result"]["tools"]
             self.assertEqual({tool["name"] for tool in descriptors},
-                             {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report"})
+                             {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report", "list_tasks", "find_task"})
             for tool in descriptors:
                 self.assertEqual(tool["annotations"]["readOnlyHint"], tool["name"] != "send_prompt")
                 self.assertFalse(tool["annotations"]["openWorldHint"])

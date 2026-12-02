@@ -149,7 +149,7 @@ class MailboxOAuthTests(unittest.TestCase):
         listed = self.request_mcp(token, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = listed.json()["result"]["tools"]
         self.assertEqual({tool["name"] for tool in tools},
-                         {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report"})
+                         {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report", "list_tasks", "find_task"})
         for tool in tools:
             self.assertEqual(tool["_meta"]["securitySchemes"], [{"type": "oauth2", "scopes": [SCOPE]}])
         echo = {**PING, "params": {"name": "echo", "arguments": {"message": "verification"}}}

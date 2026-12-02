@@ -175,7 +175,7 @@ class DedicatedEventsTests(unittest.TestCase):
                 self.assertNotIn("events", result["capabilities"])
             catalog = self.rpc("/mcp", "tools/list", token=token).json()["result"]["tools"]
             self.assertEqual({tool["name"] for tool in catalog},
-                             {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report"})
+                             {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report", "list_tasks", "find_task"})
             self.assertNotIn("result", self.rpc("/mcp", "events/list", token=token).json())
         self.assertEqual(self.refresh(self.old.refresh_token, scope=EVENT_SCOPE).status_code, 400)
         self.assertEqual(self.refresh(self.old.refresh_token).json()["scope"], SCOPE)
@@ -218,6 +218,38 @@ class DedicatedEventsTests(unittest.TestCase):
         self.assertGreaterEqual(self.token(query["code"][0], verifier).status_code, 400)
         self.assertEqual(self.token(query["code"][0], verifier, prefix="").json()["scope"], SCOPE)
 
+    def test_submission_discovery_is_authorized_only_on_tools_resource(self):
+        self.store.set_enabled(True)
+        wrong_scope = MailboxOAuth(self.oauth_db, ORIGIN + "/mcp", metadata, events_enabled=lambda: True)
+        now = int(time.time())
+        with wrong_scope.connect() as db:
+            scope_only = wrong_scope.issue(db, [EVENT_SCOPE], uuid4().hex, now, now + 900)
+        event_only = self.authorize()["access_token"]
+        task_id = self.mailbox.send_prompt(self.session, "Synthetic report input", "synthetic-id")["task_id"]
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                for name, args in (
+                    ("list_tasks", {"session_id": self.session}),
+                    ("find_task", {"session_id": self.session, "request_id": "synthetic-id"}),
+                ):
+                    params = {"name": name, "arguments": args}
+                    response = self.rpc("/mcp", "tools/call", params, token=self.old.access_token, modern=modern)
+                    self.assertEqual(response.status_code, 200)
+                    output = response.json()["result"]["structuredContent"]
+                    item = output["tasks"][0] if name == "list_tasks" else output["task"]
+                    self.assertEqual(item["task_id"], task_id)
+                    self.assertFalse(any(k in item for k in ("prompt", "report", "request_id")))
+                    self.assertEqual(self.rpc("/mcp", "tools/call", params, modern=modern).status_code, 401)
+                    self.assertEqual(self.rpc("/mcp", "tools/call", params, token=scope_only.access_token,
+                                              modern=modern).status_code, 403)
+                    self.assertEqual(self.rpc("/mcp", "tools/call", params, token=event_only,
+                                              modern=modern).status_code, 401)
+                    self.assertNotIn("result", self.rpc(EVENTS_PATH, "tools/call", params,
+                                                        token=event_only, modern=modern).json())
+        submit = {"name": "send_prompt", "arguments": {"session_id": self.session, "prompt": "Not accepted"}}
+        self.assertEqual(self.rpc("/mcp", "tools/call", submit).status_code, 401)
+        self.assertFalse(self.messages.with_name("submissions.jsonl").exists())
+
     def test_event_discovery_exposes_zero_tools_in_both_generations(self):
         self.store.set_enabled(True)
         token = self.authorize()["access_token"]
@@ -234,7 +266,7 @@ class DedicatedEventsTests(unittest.TestCase):
             listed = self.rpc(EVENTS_PATH, "events/list", token=token, modern=modern).json()["result"]["events"]
             self.assertEqual(set(listed[0]["inputSchema"]["properties"]), {"session_id", "task_id", "all_sessions"})
             self.assertEqual(self.rpc(EVENTS_PATH, "tools/list", token=token, modern=modern).json()["result"]["tools"], [])
-            for name in ("ping", "send_prompt", "list_sessions", "get_report"):
+            for name in ("ping", "send_prompt", "list_sessions", "get_report", "list_tasks", "find_task"):
                 r = self.rpc(EVENTS_PATH, "tools/call", {"name": name, "arguments": {}}, token=token, modern=modern)
                 self.assertNotIn("result", r.json())
             self.assertEqual(self.rpc("/mcp", "tools/list", token=token, modern=modern).status_code, 401)

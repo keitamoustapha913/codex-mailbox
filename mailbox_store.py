@@ -14,11 +14,30 @@ from notification_store import ensure_schema as ensure_notification_schema
 
 STATE_DIRECTORY = Path(__file__).resolve().parent / ".mailbox_messages"
 MAX_MESSAGE_BYTES = 256 * 1024
+MAX_REQUEST_ID_BYTES = 512
+DEFAULT_TASK_LIMIT = 20
+MAX_TASK_LIMIT = 100
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
 class MailboxError(ValueError):
     """A mailbox operation was rejected for a reason safe to show to the caller."""
+
+
+class RequestIdConflict(MailboxError):
+    """The same session and request ID were supplied with different text."""
+
+
+def require_request_id(value: str) -> bytes:
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_REQUEST_ID_BYTES:
+        raise MailboxError("Request ID must contain 1 to 512 UTF-8 bytes.")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeError:
+        raise MailboxError("Request ID must be valid UTF-8.") from None
+    if len(encoded) > MAX_REQUEST_ID_BYTES:
+        raise MailboxError("Request ID must contain 1 to 512 UTF-8 bytes.")
+    return encoded
 
 
 def mailbox_database(directory: Path = STATE_DIRECTORY) -> Path:
@@ -30,7 +49,7 @@ def mailbox_database(directory: Path = STATE_DIRECTORY) -> Path:
 
 
 def require_id(value: str, label: str) -> None:
-    if not ID_PATTERN.fullmatch(value):
+    if not isinstance(value, str) or not ID_PATTERN.fullmatch(value):
         raise MailboxError(f"Invalid {label} ID.")
 
 
@@ -202,14 +221,7 @@ class Mailbox:
         require_id(session_id, "session")
         prompt_digest = sha256(require_message(prompt, "Prompt")).hexdigest()
         if request_id is not None:
-            if not isinstance(request_id, str) or not request_id.strip():
-                raise MailboxError("Request ID must contain 1 to 512 UTF-8 bytes.")
-            try:
-                request_id_size = len(request_id.encode("utf-8"))
-            except UnicodeError:
-                raise MailboxError("Request ID must be valid UTF-8.") from None
-            if request_id_size > 512:
-                raise MailboxError("Request ID must contain 1 to 512 UTF-8 bytes.")
+            require_request_id(request_id)
         task_id = uuid4().hex
         with self.connect() as db:
             # Keep the registration check and duplicate check serialized with unregistration and other sends.
@@ -228,7 +240,7 @@ class Mailbox:
                     (session_id, request_id),
                 ).fetchone()
                 if previous is not None and previous["prompt"] != prompt:
-                    raise MailboxError("Request ID was already used for a different prompt.")
+                    raise RequestIdConflict("Request ID was already used for a different prompt.")
             if previous is not None:
                 return {"task_id": previous["task_id"], "duplicate": True}
             now = timestamp()
@@ -239,6 +251,49 @@ class Mailbox:
                 (task_id, session_id, prompt, prompt_digest, request_id, now, now),
             )
         return {"task_id": task_id, "duplicate": False}
+
+    @staticmethod
+    def _task_metadata(row: sqlite3.Row) -> dict:
+        item = dict(row)
+        request_id = item.pop("request_id")
+        item["request_id_sha256"] = sha256(request_id.encode("utf-8")).hexdigest() if request_id is not None else None
+        item["report_ready"] = bool(item["report_ready"])
+        return item
+
+    @staticmethod
+    def _require_registered(db: sqlite3.Connection, session_id: str) -> None:
+        row = db.execute("SELECT registered FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        if row is None or not row["registered"]:
+            raise MailboxError("Session is not registered.")
+
+    def list_tasks(self, session_id: str, limit: int = DEFAULT_TASK_LIMIT) -> dict:
+        require_id(session_id, "session")
+        if type(limit) is not int or not 1 <= limit <= MAX_TASK_LIMIT:
+            raise MailboxError("Task limit must be an integer from 1 to 100.")
+        with self.connect() as db:
+            db.execute("BEGIN")
+            self._require_registered(db, session_id)
+            rows = db.execute(
+                """SELECT task_id, session_id, status, created_at, updated_at, request_id,
+                          report IS NOT NULL AS report_ready FROM tasks
+                   WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+                (session_id, limit + 1),
+            ).fetchall()
+        return {"tasks": [self._task_metadata(row) for row in rows[:limit]], "truncated": len(rows) > limit}
+
+    def find_task(self, session_id: str, request_id: str) -> dict:
+        require_id(session_id, "session")
+        require_request_id(request_id)
+        with self.connect() as db:
+            db.execute("BEGIN")
+            self._require_registered(db, session_id)
+            row = db.execute(
+                """SELECT task_id, session_id, status, created_at, updated_at, request_id,
+                          report IS NOT NULL AS report_ready FROM tasks
+                   WHERE session_id = ? AND request_id = ?""",
+                (session_id, request_id),
+            ).fetchone()
+        return {"found": row is not None, "task": self._task_metadata(row) if row is not None else None}
 
     def pending(self, session_id: str) -> list[dict[str, str]]:
         require_id(session_id, "session")
