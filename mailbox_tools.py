@@ -9,6 +9,7 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from starlette.concurrency import run_in_threadpool
 
+from deployment_acceptance import AcceptanceError
 from mailbox_store import (
     DEFAULT_TASK_LIMIT, MAX_REQUEST_ID_BYTES, MAX_TASK_LIMIT, Mailbox, MailboxError, RequestIdConflict,
 )
@@ -99,6 +100,20 @@ TOOLS = [
 ]
 
 
+DEPLOYMENT_TOOL = "deployment_acceptance"
+DEPLOYMENT_DESCRIPTOR = _tool(
+    DEPLOYMENT_TOOL,
+    "Read an active cutover challenge with no arguments. Only after explicit owner approval "
+    "and remote verification, acknowledge that exact cutover with its returned cutover and challenge. "
+    "Do not display or log the challenge. This tool never submits a Codex task.",
+    {"type": "object", "additionalProperties": False, "properties": {
+        "cutover": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "challenge": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    }, "oneOf": [{"maxProperties": 0}, {"required": ["cutover", "challenge"]}]},
+    enqueue=True,
+)
+
+
 class ToolFailure(Exception):
     pass
 
@@ -156,11 +171,12 @@ async def submit_tool(mailbox: Mailbox, args: dict) -> types.CallToolResult:
     return response
 
 
-def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Path | None = None) -> None:
+def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Path | None = None,
+                   *, acceptance=None, revision=None, family=None) -> None:
     # Keep `scope` in the signature for compatibility with callers; the stable catalog's
     # security metadata uses the single mailbox tools scope.
     tools = [tool.model_copy(update={"meta": {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]}})
-             for tool in TOOLS]
+             for tool in (TOOLS if acceptance is None else [*TOOLS, DEPLOYMENT_DESCRIPTOR])]
 
     def registered_sessions():
         sessions = mailbox.list_sessions()
@@ -182,7 +198,23 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
             elif params.name == "list_sessions":
                 result = await mailbox_call(registered_sessions)
                 wrap = True
+            elif params.name == DEPLOYMENT_TOOL and acceptance is not None:
+                if set(args) not in (set(), {"cutover", "challenge"}) or any(not isinstance(value, str) for value in args.values()):
+                    raise ToolFailure("Deployment acceptance unavailable or invalid.")
+                try:
+                    result = await run_in_threadpool(
+                        acceptance.exchange, revision, family(), args.get("challenge"), args.get("cutover"))
+                except (AcceptanceError, OSError, sqlite3.Error):
+                    raise ToolFailure("Deployment acceptance unavailable or invalid.") from None
+                wrap = False
             elif params.name == "send_prompt":
+                if acceptance is not None:
+                    try:
+                        closed = await run_in_threadpool(acceptance.admissions_closed)
+                    except (AcceptanceError, OSError, sqlite3.Error):
+                        closed = True
+                    if closed:
+                        raise ToolFailure("Mailbox submissions are paused during deployment verification.")
                 return await submit_tool(mailbox, args)
             elif params.name == "list_tasks":
                 result = await mailbox_call(mailbox.list_tasks, args["session_id"], args.get("limit", DEFAULT_TASK_LIMIT))

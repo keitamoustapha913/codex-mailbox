@@ -24,6 +24,7 @@ from mailbox_store import Mailbox
 from notification_store import NotificationStore
 from notification_webhook import Webhook
 from oauth_server import build_app, build_production_app
+from test_deployment_acceptance import open_fixture_window
 
 ORIGIN = "https://mailbox.example.test"
 KEY = b"fixture01234567890123456789012345"
@@ -466,3 +467,66 @@ class DedicatedEventsTests(unittest.TestCase):
         self.assertEqual(self.store.status()["subscriptions_active"], 0)
         self.assertEqual(self.store.status()["pending"], 0)
         self.assertTrue(self.oauth_db.with_name(EVENTS_DATABASE).is_file())
+
+
+class DeploymentToolWireTests(unittest.TestCase):
+    rpc = DedicatedEventsTests.rpc
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        database = self.root / "oauth.db"
+        self.revision = "a" * 40
+        self.family = uuid4().hex
+        self.cutover = uuid4().hex
+        from deployment_acceptance import Acceptance
+        self.state = Acceptance(self.root / Acceptance.filename)
+        self.state.create(self.revision, self.cutover, self.family)
+        self.app, events, provider = build_production_app(
+            ORIGIN, database, metadata, acceptance=self.state, revision=self.revision)
+        events.state.notification_dispatcher.start = AsyncMock()
+        tools = MailboxOAuth(database, ORIGIN + "/mcp", metadata)
+        now = int(time.time())
+        with tools.connect() as db:
+            self.token = tools.issue(db, [SCOPE], self.family, now, now + 900).access_token
+            self.other = tools.issue(db, [SCOPE], uuid4().hex, now, now + 900).access_token
+            self.wrong_scope = tools.issue(db, [EVENT_SCOPE], self.family, now, now + 900).access_token
+        with provider.connect() as db:
+            self.event_token = provider.issue(db, [EVENT_SCOPE], self.family, now, now + 900).access_token
+        events.state.notification_store.set_enabled(True)
+        self.client = self.enterContext(TestClient(self.app, base_url=ORIGIN))
+
+    def call(self, token, arguments=None, *, path="/mcp", modern=True):
+        return self.rpc(path, "tools/call", {"name": "deployment_acceptance", "arguments": arguments or {}},
+                        token=token, modern=modern)
+
+    def test_roundtrip_on_both_protocols_and_resource_isolation(self):
+        open_fixture_window(self.state, self.revision)
+        self.assertEqual(self.call(None).status_code, 401)
+        self.assertEqual(self.call(self.wrong_scope).status_code, 403)
+        self.assertTrue(self.call(self.other).json()["result"]["isError"])
+        wrong_resource = self.call(self.event_token).status_code
+        self.assertEqual(wrong_resource, 401)
+        events = self.rpc(EVENTS_PATH, "tools/list", token=self.event_token).json()["result"]
+        self.assertEqual(events["tools"], [])
+        self.assertIn("error", self.call(self.event_token, path=EVENTS_PATH).json())
+        for modern in (False, True):
+            catalog = self.rpc("/mcp", "tools/list", token=self.token, modern=modern).json()["result"]
+            self.assertIn("deployment_acceptance", {tool["name"] for tool in catalog["tools"]})
+            response = self.call(self.token, modern=modern)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            challenge = response.json()["result"]["structuredContent"]
+            self.assertEqual(challenge["revision"], self.revision)
+            self.assertEqual(self.state.decision(), "waiting")
+        args = {key: challenge[key] for key in ("cutover", "challenge")}
+        self.assertTrue(self.call(self.other, args).json()["result"]["isError"])
+        self.assertEqual(self.state.decision(), "waiting")
+        result = self.call(self.token, args).json()["result"]["structuredContent"]
+        self.assertTrue(result["acknowledged"])
+        self.assertNotIn("challenge", result)
+        self.assertEqual(self.state.decision(), "accepted")
+        self.assertTrue(self.call(self.token, args).json()["result"]["isError"])
+
+    def test_verification_admission_fence_prevents_new_tasks(self):
+        open_fixture_window(self.state, self.revision)
+        response = self.rpc("/mcp", "tools/call", {"name": "send_prompt", "arguments": {}}, token=self.token)
+        self.assertIn("paused during deployment verification", response.json()["result"]["content"][0]["text"])

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 from urllib.parse import parse_qs, urlsplit
 from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -48,7 +49,8 @@ from mailbox_oauth import (
 )
 from mailbox_store import STATE_DIRECTORY as MESSAGE_STATE_DIRECTORY, Mailbox, mailbox_database
 from mailbox_session_metadata import ADAPTER_STATE_DIRECTORY, read_bindings
-from mailbox_tools import register_tools
+from deployment_acceptance import Acceptance
+from mailbox_tools import DEPLOYMENT_TOOL, register_tools
 from notification_store import NotificationStore
 from notification_webhook import Webhook
 from notification_rpc import EventsRPC, EventError
@@ -69,6 +71,7 @@ FORM_HEADERS = {
     ),
     "X-Content-Type-Options": "nosniff",
 }
+current_tools_family: ContextVar[str | None] = ContextVar("mailbox_tools_family", default=None)
 current_principal: ContextVar[str | None] = ContextVar("mailbox_oauth_principal", default=None)
 
 
@@ -282,17 +285,29 @@ class MailboxHTTPPolicy:
                 MutableHeaders(scope=message)["Cache-Control"] = "no-store"
             await send(message)
 
+        family = None
+        params = document.get("params") if isinstance(document, dict) else None
+        if (self.mcp_path == "/mcp" and method == "tools/call" and SCOPE in granted
+                and isinstance(params, dict) and params.get("name") == DEPLOYMENT_TOOL):
+            try:
+                row = self.provider.lookup(token, "access")
+                if row is not None and row["resource"] == self.provider.resource and SCOPE in row["scopes"].split():
+                    family = row["family"]
+            except (OSError, sqlite3.Error):
+                pass
+        tools_marker = current_tools_family.set(family)
         marker = current_principal.set(principal)
         try:
             await self.app(scope, replay_body, send_private)
         finally:
             current_principal.reset(marker)
+            current_tools_family.reset(tools_marker)
 
 
 def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = load_chatgpt_metadata,
               *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
               notification_store: NotificationStore | None = None, events_rpc: EventsRPC | None = None,
-              profile: str = "legacy"):
+              profile: str = "legacy", acceptance: Acceptance | None = None, revision: str | None = None):
     origin = https_origin(origin)
     if profile not in {"legacy", "tools", "events"}:
         raise ValueError("Unknown mailbox profile")
@@ -334,7 +349,9 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
     mcp = Server(service_name, version="1.0.0" if dedicated else "0.1.0",
                  on_list_tools=no_tools if dedicated else None)
     if not dedicated:
-        register_tools(mcp, mailbox, SCOPE, adapter_db)
+        register_tools(mcp, mailbox, SCOPE, adapter_db,
+                       acceptance=acceptance if profile == "tools" else None,
+                       revision=revision, family=current_tools_family.get)
     webhook = Webhook({"connectors.api.openai.com"})
     eligible_sessions = lambda _principal: _eligible_linked_sessions(mailbox, adapter_db)
 
@@ -594,12 +611,13 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
 
 
 def build_production_app(origin: str, database: Path, metadata_loader: MetadataLoader = load_chatgpt_metadata,
-                         *, mailbox_db: Path | None = None, adapter_db: Path | None = None):
+                         *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
+                         acceptance: Acceptance | None = None, revision: str | None = None):
     """Route two exact resources and issuers on one listener, with one dispatcher."""
     if mailbox_db is None:
         mailbox_db = database.with_name("messages.db")
     tools, _ = build_app(origin, database, metadata_loader, mailbox_db=mailbox_db,
-                         adapter_db=adapter_db, profile="tools")
+                         adapter_db=adapter_db, profile="tools", acceptance=acceptance, revision=revision)
     events_database = database.with_name(EVENTS_DATABASE)
     try:
         tools.state.notification_store.retire_legacy_subscriptions(EVENTS_PRINCIPAL_PREFIX)
@@ -678,8 +696,18 @@ def main() -> None:
         if args.command == "serve":
             if args.events:
                 parser.error("--events selects the OAuth resource for approve or revoke-all")
-            app, _, _ = build_production_app(origin, database, mailbox_db=mailbox_database(args.mailbox_state_dir),
-                                             adapter_db=args.adapter_state_dir / "adapter.db")
+            try:
+                revision = subprocess.check_output(
+                    ["git", "rev-parse", "--verify", "HEAD"], cwd=Path(__file__).resolve().parent,
+                    stderr=subprocess.DEVNULL, timeout=3, text=True,
+                ).strip()
+            except (OSError, subprocess.SubprocessError):
+                revision = None
+            app, _, _ = build_production_app(
+                origin, database, mailbox_db=mailbox_database(args.mailbox_state_dir),
+                adapter_db=args.adapter_state_dir / "adapter.db",
+                acceptance=Acceptance(database.with_name(Acceptance.filename)), revision=revision,
+            )
         else:
             messages_db = mailbox_database(args.mailbox_state_dir)
             notification_store = NotificationStore(messages_db) if messages_db.exists() else None

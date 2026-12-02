@@ -1,0 +1,158 @@
+"""Restartable deployment coordinator. Host actions are supplied by the supervisor.
+
+Action implementations must have bounded timeouts and never leave child commands
+running after the supervisor is killed. Recovery must be idempotent and preserve
+the current databases. No host action is registered by importing this module.
+"""
+
+from contextlib import contextmanager
+from typing import ContextManager, Protocol
+
+from deployment_acceptance import Acceptance, AcceptanceError
+
+
+class Maintenance(Protocol):
+    def ready(self) -> bool:
+        """Check exact clean revisions, report/final/delivery fence, owner readiness and quiet gates."""
+
+    def exclusive(self) -> ContextManager:
+        """Acquire the existing manager/maintenance lock with a bounded timeout."""
+
+    def quiesce(self) -> bool:
+        """Close admission and verify both writers stopped and no work slipped in."""
+
+    def backup(self) -> None:
+        """Verify and record all four private consistent backup databases."""
+
+    def install(self) -> None:
+        """Fast-forward exact target and start only HTTP/adapter, with admissions fenced."""
+
+    def verify_target(self) -> None:
+        """Verify local state, public reachability and four exact links, or raise."""
+
+    def restore(self) -> None:
+        """Idempotently restore baseline services or software and verify four links."""
+
+
+TERMINAL = frozenset({"accepted", "aborted", "rolled_back"})
+
+
+class Guard:
+    def __init__(self, state: Acceptance, maintenance: Maintenance, revision: str,
+                 *, wait_until: float, cutover_seconds: int, recovery_seconds: int):
+        if not (0 < cutover_seconds <= 600 and 0 < recovery_seconds <= 600):
+            raise ValueError("Invalid maintenance deadline.")
+        self.state = state
+        self.maintenance = maintenance
+        self.revision = revision
+        self.wait_until = wait_until
+        self.cutover_seconds = cutover_seconds
+        self.recovery_seconds = recovery_seconds
+
+    @contextmanager
+    def _row(self):
+        with self.state.transaction() as db:
+            row = self.state.row(db)
+            if row["revision"] != self.revision:
+                raise AcceptanceError()
+            yield db, row
+
+    def _phase(self, phase, deadline=None):
+        with self._row() as (db, _):
+            db.execute("UPDATE cutover SET phase=?, phase_deadline=? WHERE id=1", (phase, deadline))
+
+    def status(self):
+        with self._row() as (_, row):
+            return {key: row[key] for key in ("phase", "revision", "cutover", "deadline", "phase_deadline", "wait_deadline")}
+
+    def cancel(self):
+        with self.state.locked(), self._row() as (db, row):
+            if row["phase"] != "prepared":
+                raise AcceptanceError()
+            db.execute("UPDATE cutover SET phase='aborted' WHERE id=1")
+
+    def _check_deadline(self):
+        with self._row() as (_, row):
+            if self.state.clock() >= row["phase_deadline"]:
+                raise TimeoutError()
+
+    def _restore(self):
+        with self._row() as (db, row):
+            now = self.state.clock()
+            if row["phase"] != "rolling_back":
+                db.execute("""UPDATE cutover SET phase='rolling_back', phase_deadline=?,
+                           challenge=NULL WHERE id=1""", (now + self.recovery_seconds,))
+            elif now >= row["phase_deadline"]:
+                return "operator_recovery_required"
+        try:
+            self.maintenance.restore()
+            self._check_deadline()
+        except Exception:
+            # Leave the write-ahead recovery intent intact for the supervisor.
+            return "rolling_back"
+        self._phase("rolled_back")
+        return "rolled_back"
+
+    def _cutover(self):
+        # Record intent before the first host mutation, so an interrupted call
+        # can only lead to recovery on the next supervisor invocation.
+        self._phase("cutover", self.state.clock() + self.cutover_seconds)
+        try:
+            if not self.maintenance.quiesce():
+                return self._restore()
+            self._check_deadline()
+            self.maintenance.backup()
+            self._check_deadline()
+            self.maintenance.install()
+            self._check_deadline()
+            with self._row() as (db, _):
+                db.execute("UPDATE cutover SET phase='local_checks' WHERE id=1")
+            self.maintenance.verify_target()
+            self.state.begin(self.revision)
+            return "remote"
+        except Exception:
+            return self._restore()
+
+    def step(self):
+        """One bounded supervisor iteration. Restart with the same private state."""
+        with self.state.locked():
+            self.state.set_wait_deadline(self.revision, self.wait_until)
+            with self._row() as (db, row):
+                phase = row["phase"]
+                now = self.state.clock()
+                if phase in TERMINAL:
+                    return phase
+                if phase == "remote":
+                    receipt = (row["received"] is not None
+                               and row["opened"] <= row["received"] < row["deadline"])
+                    if receipt:
+                        phase = "confirm_local"
+                    elif self.state.window_valid(row, now):
+                        return "remote"
+                    else:
+                        # Serialize expiry against acknowledgement ingestion.
+                        db.execute("""UPDATE cutover SET phase='rolling_back', phase_deadline=?,
+                                   challenge=NULL WHERE id=1""", (now + self.recovery_seconds,))
+                if phase == "prepared" and now >= self.wait_until:
+                    db.execute("UPDATE cutover SET phase='aborted' WHERE id=1")
+                    return "aborted"
+
+            if phase == "prepared" and not self.maintenance.ready():
+                return "prepared"
+
+            with self.maintenance.exclusive():
+                if phase == "prepared":
+                    if self.state.clock() >= self.wait_until:
+                        self._phase("aborted")
+                        return "aborted"
+                    if not self.maintenance.ready():
+                        return "prepared"
+                    return self._cutover()
+                if phase == "confirm_local":
+                    try:
+                        self.maintenance.verify_target()
+                    except Exception:
+                        return self._restore()
+                    self._phase("accepted")
+                    return "accepted"
+                return self._restore()
