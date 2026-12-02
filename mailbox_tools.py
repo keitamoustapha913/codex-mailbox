@@ -1,4 +1,4 @@
-"""The mailbox's MCP tool catalog, implemented on the MCP 2 low-level API."""
+"""The mailbox's stable six-tool MCP catalog, implemented on the MCP 2 low-level API."""
 
 import json
 import sqlite3
@@ -9,11 +9,7 @@ from mcp import types
 from mcp.server.lowlevel import Server
 from starlette.concurrency import run_in_threadpool
 
-from deployment_acceptance import AcceptanceError
-from mailbox_store import (
-    DEFAULT_TASK_LIMIT, MAX_REQUEST_ID_BYTES, MAX_TASK_LIMIT, Mailbox, MailboxError, RequestIdConflict,
-)
-from submission_log import SubmissionTrace
+from mailbox_store import Mailbox, MailboxError
 from mailbox_session_metadata import enrich_sessions, read_bindings
 
 
@@ -28,20 +24,6 @@ def _tool(name: str, description: str, schema: dict[str, Any], *, enqueue: bool 
     return types.Tool(name=name, description=description, inputSchema=schema,
                       outputSchema=output_schema, annotations=ENQUEUE if enqueue else READ_ONLY,
                       _meta=TOOL_SECURITY)
-
-
-SESSION_FIELD = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
-TASK_METADATA = {
-    "type": "object",
-    "properties": {
-        "task_id": SESSION_FIELD, "session_id": SESSION_FIELD, "status": {"type": "string"},
-        "created_at": {"type": "string"}, "updated_at": {"type": "string"},
-        "report_ready": {"type": "boolean"},
-        "request_id_sha256": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-    },
-    "required": ["task_id", "session_id", "status", "created_at", "updated_at", "report_ready", "request_id_sha256"],
-    "additionalProperties": False,
-}
 
 
 TOOLS = [
@@ -81,37 +63,7 @@ TOOLS = [
           output_schema={"additionalProperties": {"anyOf": [{"type": "string"}, {"type": "boolean"},
                                                                 {"type": "null"}]},
                          "title": "get_reportDictOutput", "type": "object"}),
-    _tool("list_tasks", "List a bounded newest-first window for one registered session. "
-          "If truncated, increase the limit up to 100 or use find_task with the exact request ID. Do not poll.",
-          {"type": "object", "properties": {"session_id": SESSION_FIELD,
-                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TASK_LIMIT, "default": DEFAULT_TASK_LIMIT}},
-           "required": ["session_id"], "additionalProperties": False},
-          output_schema={"type": "object", "properties": {"tasks": {"type": "array", "items": TASK_METADATA},
-                                                          "truncated": {"type": "boolean"}},
-                         "required": ["tasks", "truncated"], "additionalProperties": False}),
-    _tool("find_task", "Find a submitted task by its exact request ID within one registered session. "
-          "A miss is a point-in-time observation. Legacy submissions have no request ID. Do not poll.",
-          {"type": "object", "properties": {"session_id": SESSION_FIELD,
-                    "request_id": {"type": "string", "minLength": 1, "maxLength": MAX_REQUEST_ID_BYTES}},
-           "required": ["session_id", "request_id"], "additionalProperties": False},
-          output_schema={"type": "object", "properties": {"found": {"type": "boolean"},
-                                                         "task": {"anyOf": [TASK_METADATA, {"type": "null"}]}},
-                         "required": ["found", "task"], "additionalProperties": False}),
 ]
-
-
-DEPLOYMENT_TOOL = "deployment_acceptance"
-DEPLOYMENT_DESCRIPTOR = _tool(
-    DEPLOYMENT_TOOL,
-    "Read an active cutover challenge with no arguments. Only after explicit owner approval "
-    "and remote verification, acknowledge that exact cutover with its returned cutover and challenge. "
-    "Do not display or log the challenge. This tool never submits a Codex task.",
-    {"type": "object", "additionalProperties": False, "properties": {
-        "cutover": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
-        "challenge": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    }, "oneOf": [{"maxProperties": 0}, {"required": ["cutover", "challenge"]}]},
-    enqueue=True,
-)
 
 
 class ToolFailure(Exception):
@@ -137,46 +89,11 @@ async def mailbox_call(operation, *arguments):
         raise ToolFailure("The private message database is temporarily unavailable.") from None
 
 
-async def submit_tool(mailbox: Mailbox, args: dict) -> types.CallToolResult:
-    session = args.get("session_id")
-    request_id = args.get("request_id")
-    trace = SubmissionTrace(mailbox.database.parent, session, request_id)
-    trace.record("observed")
-    try:
-        prompt = args.get("prompt")
-        if not isinstance(prompt, str):
-            raise MailboxError("Invalid tool arguments.")
-        result = await run_in_threadpool(mailbox.send_prompt, session, prompt, request_id)
-    except RequestIdConflict as error:
-        trace.record("idempotency_conflict")
-        raise ToolFailure(str(error)) from None
-    except MailboxError as error:
-        trace.record("validation_rejected")
-        raise ToolFailure(str(error)) from None
-    except sqlite3.Error:
-        trace.record("store_error")
-        raise ToolFailure("The private message database is temporarily unavailable.") from None
-
-    task_id = result["task_id"]
-    trace.record("duplicate" if result["duplicate"] else "committed", task_id)
-    try:
-        response = types.CallToolResult(
-            content=[types.TextContent(text=json.dumps(result, ensure_ascii=False))],
-            structuredContent=result,
-        )
-    except Exception:
-        trace.record("response_preparation_failed", task_id)
-        raise
-    trace.record("response_prepared", task_id)
-    return response
-
-
-def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Path | None = None,
-                   *, acceptance=None, revision=None, family=None) -> None:
+def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Path | None = None) -> None:
     # Keep `scope` in the signature for compatibility with callers; the stable catalog's
     # security metadata uses the single mailbox tools scope.
     tools = [tool.model_copy(update={"meta": {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]}})
-             for tool in (TOOLS if acceptance is None else [*TOOLS, DEPLOYMENT_DESCRIPTOR])]
+             for tool in TOOLS]
 
     def registered_sessions():
         sessions = mailbox.list_sessions()
@@ -198,29 +115,9 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
             elif params.name == "list_sessions":
                 result = await mailbox_call(registered_sessions)
                 wrap = True
-            elif params.name == DEPLOYMENT_TOOL and acceptance is not None:
-                if set(args) not in (set(), {"cutover", "challenge"}) or any(not isinstance(value, str) for value in args.values()):
-                    raise ToolFailure("Deployment acceptance unavailable or invalid.")
-                try:
-                    result = await run_in_threadpool(
-                        acceptance.exchange, revision, family(), args.get("challenge"), args.get("cutover"))
-                except (AcceptanceError, OSError, sqlite3.Error):
-                    raise ToolFailure("Deployment acceptance unavailable or invalid.") from None
-                wrap = False
             elif params.name == "send_prompt":
-                if acceptance is not None:
-                    try:
-                        closed = await run_in_threadpool(acceptance.admissions_closed)
-                    except (AcceptanceError, OSError, sqlite3.Error):
-                        closed = True
-                    if closed:
-                        raise ToolFailure("Mailbox submissions are paused during deployment verification.")
-                return await submit_tool(mailbox, args)
-            elif params.name == "list_tasks":
-                result = await mailbox_call(mailbox.list_tasks, args["session_id"], args.get("limit", DEFAULT_TASK_LIMIT))
-                wrap = False
-            elif params.name == "find_task":
-                result = await mailbox_call(mailbox.find_task, args["session_id"], args["request_id"])
+                result = await mailbox_call(mailbox.send_prompt, args["session_id"], args["prompt"],
+                                            args.get("request_id"))
                 wrap = False
             elif params.name == "get_status":
                 result = await mailbox_call(mailbox.get_status, args["task_id"])

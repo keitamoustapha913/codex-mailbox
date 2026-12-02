@@ -29,7 +29,7 @@ class MCPCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         handler = self.server.get_request_handler("tools/list").handler
         listed = await handler(None, types.PaginatedRequestParams())
         tools = {tool.name: tool for tool in listed.tools}
-        self.assertEqual(set(tools), {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report", "list_tasks", "find_task"})
+        self.assertEqual(set(tools), {"ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report"})
 
         send_prompt = tools["send_prompt"]
         self.assertEqual(send_prompt.input_schema["properties"]["request_id"]["anyOf"],
@@ -39,7 +39,7 @@ class MCPCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(send_prompt.annotations.read_only_hint)
         self.assertTrue(send_prompt.annotations.idempotent_hint)
 
-        for name in ("ping", "echo", "list_sessions", "get_status", "get_report", "list_tasks", "find_task"):
+        for name in ("ping", "echo", "list_sessions", "get_status", "get_report"):
             self.assertTrue(tools[name].annotations.read_only_hint)
             self.assertFalse(tools[name].annotations.open_world_hint)
             self.assertEqual(tools[name].meta["securitySchemes"][0]["scopes"], ["mailbox:tools"])

@@ -103,7 +103,7 @@ in the same browser. The callback can be retried while its code is still valid
 and unredeemed. For a missing or expired request, start a fresh authorization
 from ChatGPT.
 
-The mailbox applies the existing `mailbox:tools` OAuth scope to all eight tools.
+The mailbox applies the existing `mailbox:tools` OAuth scope to all six tools.
 
 ### Session metadata
 
@@ -194,62 +194,6 @@ request ID. Reuse that ID when retrying one request. Use a fresh ID when you wan
 identical prompt text to run again in the same session. Reusing an ID with
 different text is rejected. Calls without a request ID keep their original
 text-based deduplication, including after a restart.
-
-
-### Find a submission after a missing acknowledgement
-
-Choose a unique, opaque `request_id` for each intended assignment **before**
-calling `send_prompt`. Keep that ID and the exact prompt for any authorized
-retry.
-
-1. If the task ID is missing, call `find_task(session_id, request_id)` once
-   with the original ID. A match can be used directly with `get_status`.
-   Leave the existing task queued if its current status calls for waiting.
-2. A miss returns `{"found": false, "task": null}`. This is a point-in-time
-   result, and a concurrent submit can still commit. An empty or invalid
-   request ID is a validation error. Legacy sends without a request ID
-   cannot be found by key.
-3. For a legacy send, inspect `list_tasks(session_id, limit)` using the
-   original session and expected time. The default is 20 and the allowed
-   range is 1–100. The newest creation time appears first, with insertion
-   order breaking ties. If `truncated` is true, increase the limit up to
-   100 or use exact lookup with the original key when available. There is
-   no older-page cursor.
-4. Retry only when separately authorized and necessary. Reuse the same
-   session, exact request ID and identical prompt. Preserve the lack of a
-   request ID for an exact retry of a known legacy send. A fresh key is for
-   a different intended assignment. Do not retry merely to obtain status,
-   or poll automatically.
-
-Both tools are read-only and use the existing `mailbox:tools` authorization.
-The requested session must still be registered. Entries contain task and
-session IDs, status, UTC timestamps, report availability, and a SHA-256 of
-the exact UTF-8 request ID when one exists. Legacy entries have a null
-digest. The tools omit raw request IDs, prompts and reports. Generate
-opaque request IDs and keep secrets out of them. The Events resource has
-no callable tools.
-
-### Local submission diagnostics
-
-The authenticated `send_prompt` handler writes best-effort JSON Lines
-to `.mailbox_messages/submissions.jsonl`, next to its message database.
-Rotation replaces `submissions.jsonl.1` when the current file reaches
-256 KiB. Both files require mode 0600 within the owner-only 0700 directory.
-At most two managed files of 256 KiB each are retained. The server may
-drop records when the log directory is busy or unavailable. Log failures
-do not affect submission or idempotency.
-
-Each record contains a UTC timestamp, server-generated correlation ID,
-and a fixed phase. A syntactically valid session ID, a SHA-256 of a valid
-bounded request ID and a server-produced task ID appear where available.
-Phases are `observed`, `validation_rejected`, `idempotency_conflict`,
-`store_error`, `committed`, `duplicate`, `response_prepared`, and
-`response_preparation_failed`. The latter two describe local response
-construction. They give no evidence that ChatGPT received the response.
-Authentication, transport or schema failures before the handler, and
-upstream delivery errors after it returns, have no attributed entry.
-The log contains no prompt or response bodies, raw request IDs,
-exception details or authorization data.
 
 Message data is stored in `.mailbox_messages/messages.db`, separately from
 OAuth credentials. The message directory has mode `0700` and the database has
