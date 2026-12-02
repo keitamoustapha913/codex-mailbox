@@ -61,11 +61,11 @@ class ProcessRegistry:
         self._lock_path = self.directory / "registry.lock"
 
     @contextmanager
-    def locked(self) -> Iterator[None]:
+    def locked(self, *, blocking: bool = True) -> Iterator[None]:
         self._ensure_writable()
         fd = self._open_private(self._lock_path, os.O_RDWR, create=True)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)

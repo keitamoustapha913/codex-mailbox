@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import hmac
 import os
 from pathlib import Path
@@ -63,9 +64,11 @@ class Acceptance:
             conn.close()
 
     def create(self, revision, cutover, family):
+        families = (family,) if isinstance(family, str) else tuple(family)
         if not (re.fullmatch(r"[a-f0-9]{40}", revision)
                 and re.fullmatch(r"[a-f0-9]{32}", cutover)
-                and re.fullmatch(r"[a-f0-9]{32}", family)):
+                and 1 <= len(families) <= 2 and len(set(families)) == len(families)
+                and all(re.fullmatch(r"[a-f0-9]{32}", item) for item in families)):
             raise AcceptanceError()
         self._private(self.path.parent, 0o700, stat.S_ISDIR)
         fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_WRONLY, 0o600)
@@ -74,10 +77,10 @@ class Acceptance:
             db.execute("""CREATE TABLE cutover (
                 id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, cutover TEXT NOT NULL,
                 family TEXT NOT NULL, challenge TEXT, opened REAL, deadline REAL, received REAL,
-                phase TEXT NOT NULL, phase_deadline REAL, wait_deadline REAL, boot TEXT, elapsed REAL
+                received_family TEXT, phase TEXT NOT NULL, phase_deadline REAL, wait_deadline REAL, boot TEXT, elapsed REAL
             )""")
             db.execute("INSERT INTO cutover (id, revision, cutover, family, phase) VALUES (1, ?, ?, ?, 'prepared')",
-                       (revision, cutover, family))
+                       (revision, cutover, ":".join(sorted(families))))
         fd = os.open(self.path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
@@ -123,17 +126,20 @@ class Acceptance:
         with self.transaction() as db:
             row = self.row(db)
             now = self.clock()
-            if (row["revision"] != revision or family != row["family"] or row["phase"] != "remote"
+            if (row["revision"] != revision or family not in row["family"].split(":") or row["phase"] != "remote"
                     or row["received"] is not None or not self.window_valid(row, now)):
                 raise AcceptanceError()
             response = {"revision": row["revision"], "cutover": row["cutover"], "deadline_unix": row["deadline"]}
+            # Each eligible family gets a different challenge even though
+            # only one receipt may be written for the cutover.
+            expected = hmac.new(bytes.fromhex(row["challenge"]), family.encode("ascii"), hashlib.sha256).hexdigest()
             if challenge is None and cutover is None:
-                return {**response, "challenge": row["challenge"]}
+                return {**response, "challenge": expected}
             if (cutover != row["cutover"] or not isinstance(challenge, str)
                     or not re.fullmatch(r"[a-f0-9]{64}", challenge)
-                    or not hmac.compare_digest(challenge, row["challenge"])):
+                    or not hmac.compare_digest(challenge, expected)):
                 raise AcceptanceError()
-            db.execute("UPDATE cutover SET received=?, challenge=NULL WHERE id=1", (now,))
+            db.execute("UPDATE cutover SET received=?, received_family=?, challenge=NULL WHERE id=1", (now, family))
             return {**response, "acknowledged": True}
 
     def decision(self):

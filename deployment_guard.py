@@ -69,7 +69,8 @@ class Guard:
         with self.state.locked(), self._row() as (db, row):
             if row["phase"] != "prepared":
                 raise AcceptanceError()
-            db.execute("UPDATE cutover SET phase='aborted' WHERE id=1")
+            db.execute("UPDATE cutover SET phase='aborted', wait_deadline=COALESCE(wait_deadline, ?) WHERE id=1",
+                       (self.wait_until,))
 
     def _check_deadline(self):
         with self._row() as (_, row):
@@ -147,6 +148,9 @@ class Guard:
                         return "aborted"
                     if not self.maintenance.ready():
                         return "prepared"
+                    if self.state.clock() >= self.wait_until:
+                        self._phase("aborted")
+                        return "aborted"
                     return self._cutover()
                 if phase == "confirm_local":
                     try:

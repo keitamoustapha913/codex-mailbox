@@ -79,3 +79,19 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaises(AcceptanceError):
                 self.state.exchange(REVISION, FAMILY, nonce, CUTOVER)
             self.assertEqual(self.state.decision(), "expired")
+
+    def test_either_eligible_family_can_accept_only_its_own_challenge(self):
+        for selected in (FAMILY, "d" * 32):
+            with self.subTest(selected=selected):
+                state = Acceptance(self.path.with_name(selected + ".db"), clock=lambda: self.now)
+                state.create(REVISION, CUTOVER, [FAMILY, "d" * 32])
+                open_fixture_window(state, REVISION)
+                challenges = {family: state.exchange(REVISION, family)["challenge"]
+                              for family in (FAMILY, "d" * 32)}
+                other = next(family for family in challenges if family != selected)
+                self.assertNotEqual(challenges[other], challenges[selected])
+                with self.assertRaises(AcceptanceError):
+                    state.exchange(REVISION, selected, challenges[other], CUTOVER)
+                state.exchange(REVISION, selected, challenges[selected], CUTOVER)
+                with state.transaction() as db:
+                    self.assertEqual(state.row(db)["received_family"], selected)
