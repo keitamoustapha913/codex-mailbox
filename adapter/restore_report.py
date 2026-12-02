@@ -64,7 +64,7 @@ class Evidence:
         return dict(data, evidence_sha256=fingerprint)
 
 
-def load_state(message_db, journal_db, task_id):
+def load_state(message_db, journal_db, task_id, *, manual=False):
     with read_db(message_db) as m, read_db(journal_db) as j:
         dispatch = j.execute("SELECT * FROM dispatches WHERE task_id=?", (task_id,)).fetchone()
         task = m.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -89,6 +89,19 @@ def load_state(message_db, journal_db, task_id):
         registered = m.execute("SELECT registered FROM sessions WHERE session_id=?", (session_id,)).fetchone()
         if not binding or binding["thread_id"] != dispatch["thread_id"] or registered is None or registered[0] != 1:
             raise MailboxError("The exact registered thread binding did not verify.")
+        if manual and (
+            j.execute(
+                """SELECT 1 FROM dispatches WHERE task_id <> ? AND (thread_id = ? OR session_id = ?)
+                   AND state NOT IN ('completed', 'failed', 'interrupted', 'abandoned')""",
+                (task_id, dispatch["thread_id"], session_id),
+            ).fetchone()
+            or m.execute(
+                """SELECT 1 FROM tasks WHERE task_id <> ? AND session_id = ?
+                   AND status NOT IN ('pending', 'completed', 'failed', 'interrupted')""",
+                (task_id, session_id),
+            ).fetchone()
+        ):
+            raise MailboxError("A conflicting mailbox dispatch exists for this thread or session.")
         settings = m.execute("SELECT enabled FROM notification_settings WHERE singleton=1").fetchone()
         if settings is None or settings[0] != 0:
             raise MailboxError("Saved report recovery requires disabled notifications.")
@@ -99,12 +112,33 @@ def load_state(message_db, journal_db, task_id):
         return dict(task), dict(dispatch), link
 
 
+async def read_historical_turn(client, thread_id, turn_id):
+    """Check every bounded turn page for conflicting identities on an active thread."""
+    target = []
+    active = []
+    async for page in pages(client, "thread/turns/list", threadId=thread_id,
+                            itemsView="notLoaded", max_pages=256):
+        for turn in page:
+            if turn.get("id") == turn_id:
+                target.append(turn)
+            if turn.get("status") == "inProgress":
+                active.append(turn.get("id"))
+    if (len(target) != 1 or target[0].get("status") != "completed"
+            or type(target[0].get("completedAt")) is not int):
+        raise MailboxError("The historical target turn is not uniquely completed.")
+    if len(active) != 1 or not isinstance(active[0], str) or not active[0] or active[0] == turn_id:
+        raise MailboxError("A distinct active turn could not be verified.")
+    return target[0]
+
+
 async def collect(task, dispatch, link, turn_id, user_item_id, *, manual=False):
     if dispatch["turn_id"] not in (None, turn_id) or dispatch["user_item_id"] not in (None, user_item_id):
         raise MailboxError("The supplied turn or user item conflicts with the journal.")
     async with RpcClient(link.socket_path) as client:
         thread = await read_binding(client, link)
-        if thread["status"]["type"] not in {"idle", "notLoaded"}:
+        state = thread["status"]["type"]
+        attested_active = manual and state == "active"
+        if state not in {"idle", "notLoaded"} and not attested_active:
             raise MailboxError("The linked thread must be idle or saved.")
         async for page in pages(client, "thread/queue/list", threadId=link.thread_id):
             if any(row.get("id") == dispatch["queue_id"] or row.get("clientUserMessageId") == task["task_id"]
@@ -116,7 +150,10 @@ async def collect(task, dispatch, link, turn_id, user_item_id, *, manual=False):
                                         None if manual else dispatch["turn_id"], max_pages=256)
         if matches != {(turn_id, user_item_id)}:
             raise MailboxError("The exact turn does not identify a unique correlated mailbox user item.")
-        turn = await read_turn(client, link.thread_id, turn_id, None)
+        if attested_active:
+            turn = await read_historical_turn(client, link.thread_id, turn_id)
+        else:
+            turn = await read_turn(client, link.thread_id, turn_id, None)
         if not turn:
             raise MailboxError("The exact turn is unavailable in saved history.")
         if not dispatch["turn_id"] and (
@@ -239,7 +276,7 @@ async def restore(args):
         raise MailboxError("Private response review is available only in the owner-attested dry run.")
     message_db = args.mailbox_state_dir.absolute() / "messages.db"
     journal_db = args.state_dir.absolute() / "adapter.db"
-    task, dispatch, link = load_state(message_db, journal_db, args.task_id)
+    task, dispatch, link = load_state(message_db, journal_db, args.task_id, manual=manual)
     turn = args.turn or dispatch["turn_id"]
     user_item = args.user_item or dispatch["user_item_id"]
     if not turn or not user_item:
@@ -255,7 +292,7 @@ async def restore(args):
         registry = None
         session_lock = nullcontext()
     with lock_file(registry) if registry else nullcontext(), session_lock:
-        task, dispatch, current_link = load_state(message_db, journal_db, args.task_id)
+        task, dispatch, current_link = load_state(message_db, journal_db, args.task_id, manual=manual)
         if current_link != link:
             raise MailboxError("The session binding changed during review.")
         evidence = await _collect_with_deadline(task, dispatch, link, turn, user_item, manual)
@@ -270,7 +307,7 @@ async def restore(args):
             return dict(meta, result="dry_run")
         if args.apply != meta["evidence_sha256"]:
             raise MailboxError("The verified evidence differs from the approved digest.")
-        latest, latest_dispatch, latest_link = load_state(message_db, journal_db, args.task_id)
+        latest, latest_dispatch, latest_link = load_state(message_db, journal_db, args.task_id, manual=manual)
         if (latest, latest_dispatch, latest_link) != (task, dispatch, link):
             raise MailboxError("Mailbox or journal state changed during review.")
         if task["status"] == dispatch["state"] == "completed" and dispatch["final_item_id"] == evidence.final_item:
@@ -282,11 +319,11 @@ async def restore(args):
             if fresh.metadata() != meta or fresh.report != evidence.report:
                 raise MailboxError("The owner-attested evidence changed during backup.")
             _check_capture(fresh)
-        latest, latest_dispatch, latest_link = load_state(message_db, journal_db, args.task_id)
+        latest, latest_dispatch, latest_link = load_state(message_db, journal_db, args.task_id, manual=manual)
         if (latest, latest_dispatch, latest_link) != (task, dispatch, link):
             raise MailboxError("Mailbox or journal state changed during backup.")
         persist(message_db, journal_db, evidence)
-        saved, finished, _ = load_state(message_db, journal_db, args.task_id)
+        saved, finished, _ = load_state(message_db, journal_db, args.task_id, manual=manual)
         if saved["status"] != "completed" or saved["report"] != evidence.report or (
             finished["state"] != "completed" or finished["final_item_id"] != evidence.final_item
         ):

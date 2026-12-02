@@ -58,12 +58,21 @@ authorization checks for manual recovery.
 
 Use the local `restore-report --owner-attested` option for an exact historical
 completion when the owner accepts the stated trust limits. The selected
-thread must be idle or saved and its exact queue entry absent. A loaded idle
-thread, an open writable descriptor, and a group-write bit do not require
-closing the client or changing the rollout mode for this option. Other
-sessions may continue normal work. World-writable sources, wrong ownership,
-hard links, path substitutions, incomplete records, ambiguity, active target
-work, and conflicting results remain stop conditions.
+thread's exact queue entry must be absent. An active thread is eligible only
+if bounded, complete turn pagination confirms one uniquely completed
+historical target and a distinct in-progress turn. Conflicting mailbox
+dispatches in the same thread or session block recovery. Pending,
+unclaimed prompts remain pending. Recovery uses read-only App Server
+calls and does not resume, interrupt or submit a turn.
+
+An open writable descriptor and a group-write bit do not require closing
+the client or changing the rollout mode for this option. Other sessions
+may continue normal work. World-writable sources, wrong ownership, hard
+links, path substitutions, incomplete records, ambiguity and conflicting
+results remain stop conditions. An append can trigger a bounded retry
+when the captured prefix still matches. If the file never settles during
+the checked reads, even legitimate active work can defer recovery. The
+strict recovery and unattended capture paths retain their existing checks.
 
 The option separates four questions.
 
@@ -267,7 +276,7 @@ There is no historical replay on later enablement.
 
 If interrupted after the checkpoint, preserve the current databases and
 receipt. Run the same dry run and apply the same digest with a **new**
-backup directory once the binding is idle. After the report is durable,
+backup directory once the chosen recovery mode verifies the target again. After the report is durable,
 the existing adapter can finish the terminal journal transition without
 rewriting the report. An exact completed repair can return
 `already_completed`. A conflicting report fails closed. Never restore

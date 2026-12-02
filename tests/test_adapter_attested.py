@@ -1,9 +1,12 @@
+from datetime import datetime
 import json
 from unittest.mock import patch
 import unittest
 
 from adapter.journal import Journal
+import adapter.restore_report as recovery
 from adapter.restore_report import CHECKPOINT, Evidence, _check_capture, load_state, restore
+from adapter.service import LockBusy, ServiceControl
 from mailbox_store import Mailbox, MailboxError
 import test_adapter_restore_report as recovery_fixtures
 from adapter.provenance import EvidenceError, attested_final, saved_final
@@ -81,6 +84,122 @@ class AttestedRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.args.backup_dir = self.home / "attested-backup"
         return draft
 
+    def begin_unrelated_turn(self):
+        return self.server.start("synthetic-local-client")
+
+    async def test_active_unrelated_turn_can_append_through_backup_and_keep_same_digest(self):
+        draft = await self.approved()
+        active_id = self.begin_unrelated_turn()
+        self.server.socket.clear()
+        real_backups = recovery.make_backups
+
+        def backups_then_append(*args):
+            count = real_backups(*args)
+            self.server.save("event_msg", type="later", turn_id=active_id)
+            return count
+
+        with patch.object(recovery, "make_backups", side_effect=backups_then_append):
+            result = await restore(self.args)
+        self.assertEqual(result["evidence_sha256"], draft["evidence_sha256"])
+        self.assertEqual(result["result"], "completed")
+        self.assertEqual(self.mailbox.get_report(self.task)["report"], self.report)
+        self.assertEqual(self.server.turns[-1]["status"], "inProgress")
+        self.assertNotIn("thread/resume", self.server.socket)
+        self.assertNotIn("thread/queue/add", self.server.socket)
+        self.assertEqual(self.server.sent, 1)
+        self.assert_no_events()
+
+    async def test_active_status_without_evidence_of_a_different_turn_fails_closed(self):
+        self.server.thread_status = {"type": "active", "activeFlags": []}
+        with self.assertRaisesRegex(MailboxError, "distinct active turn"):
+            await self.approved()
+
+    async def test_target_cannot_also_be_reported_in_progress_on_later_turn_page(self):
+        active = self.begin_unrelated_turn()
+        original = self.server.call
+
+        async def conflicting_turn_page(method, params=None):
+            if method == "thread/turns/list":
+                if "cursor" not in params:
+                    return {"data": self.server.turns.copy(), "nextCursor":"next"}
+                return {"data":[dict(id=self.turn,status="inProgress")], "nextCursor":None}
+            return await original(method, params)
+
+        self.assertNotEqual(active, self.turn)
+        with patch.object(self.server, "call", side_effect=conflicting_turn_page):
+            with self.assertRaisesRegex(MailboxError, "uniquely completed"):
+                await self.approved()
+
+    async def test_rejects_another_claimed_mailbox_task_in_the_same_session(self):
+        await self.approved()
+        self.begin_unrelated_turn()
+        another = self.mailbox.send_prompt(self.session, "Synthetic conflicts")["task_id"]
+        self.mailbox.claim(self.session, another)
+        with self.assertRaisesRegex(MailboxError, "conflicting mailbox dispatch"):
+            await restore(self.args)
+        self.assertFalse(self.args.backup_dir.exists())
+        self.assertIsNone(self.journal.get(self.task)["final_item_id"])
+
+    async def test_rechecks_conflicting_work_created_during_backup(self):
+        self.begin_unrelated_turn()
+        await self.approved()
+        another = self.mailbox.send_prompt(self.session, "Synthetic later claim")["task_id"]
+        real_backups = recovery.make_backups
+
+        def backups_then_claim(*args):
+            count = real_backups(*args)
+            self.mailbox.claim(self.session, another)
+            return count
+
+        with patch.object(recovery, "make_backups", side_effect=backups_then_claim):
+            with self.assertRaisesRegex(MailboxError, "conflicting mailbox dispatch"):
+                await restore(self.args)
+        self.assertEqual(self.mailbox.get_status(another)["status"], "claimed")
+        self.assertIsNone(self.journal.get(self.task)["final_item_id"])
+        self.assert_no_events()
+
+    async def test_active_history_scan_limit_task_accepts_explicit_orphan_ids(self):
+        row = self.journal.update(self.task, recovery_state="history_scan_limit", turn_id=None, user_item_id=None)
+        self.server.turns[0]["startedAt"] = int(datetime.fromisoformat(row["created_at"]).timestamp())
+        self.begin_unrelated_turn()
+        self.args.turn, self.args.user_item = self.turn, self.user_item
+        draft = await self.approved()
+        self.assertEqual((draft["turn"], draft["user_item"]), (self.turn, self.user_item))
+        self.assertIsNone(self.journal.get(self.task)["turn_id"])
+        self.assertIsNone(self.journal.get(self.task)["final_item_id"])
+
+    async def test_rejects_approved_digest_if_historical_response_changes_during_active_turn(self):
+        await self.approved()
+        self.begin_unrelated_turn()
+        updated = self.report.replace("Exact", "Alter", 1)
+        self.assertEqual(len(updated), len(self.report))
+        orig = self.server.rollout.read_bytes()
+        revised = orig.replace(json.dumps(self.report).encode(), json.dumps(updated).encode())
+        self.assertEqual(len(orig), len(revised))
+        self.assertNotEqual(orig, revised)
+        self.server.rollout.write_bytes(revised)
+        for row in self.server.items:
+            if row["turnId"] == self.turn and row["item"].get("phase") == "final_answer":
+                row["item"]["text"] = updated
+        with self.assertRaisesRegex(MailboxError, "approved digest"):
+            await restore(self.args)
+        self.assertFalse(self.args.backup_dir.exists())
+        self.assertIsNone(self.journal.get(self.task)["final_item_id"])
+
+    async def test_active_recovery_respects_target_session_lock(self):
+        self.begin_unrelated_turn()
+        await self.approved()
+        control = ServiceControl(self.mailbox.database.parent)
+        with control.session_lock(self.session), self.assertRaises(LockBusy):
+            await restore(self.args)
+        self.assertFalse(self.args.backup_dir.exists())
+        self.assertIsNone(self.journal.get(self.task)["final_item_id"])
+
+    async def test_strict_recovery_still_rejects_active_thread(self):
+        self.begin_unrelated_turn()
+        with self.assertRaisesRegex(MailboxError, "idle or saved"):
+            await restore(self.args)
+
     async def test_exact_owner_attestation_receipt_and_independent_dispatch(self):
         other = self.mailbox.register("Other session")["session_id"]
         other_task = self.mailbox.send_prompt(other, "Other work")["task_id"]
@@ -140,6 +259,7 @@ class AttestedRecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(MailboxError, "approved digest"):
             await restore(self.args)
         await self.approved()
+        self.begin_unrelated_turn()
         with patch.object(Mailbox, "adapter_update", side_effect=RuntimeError("crash before report")):
             with self.assertRaises(RuntimeError):
                 await restore(self.args)
@@ -174,18 +294,20 @@ class AttestedRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_post_backup_recheck_refuses_changed_saved_provenance(self):
         await self.approved()
-        import adapter.restore_report as recovery
+        active = self.begin_unrelated_turn()
         original_backups = recovery.make_backups
 
         def backups_then_change(*args):
             count = original_backups(*args)
             rollout = self.server.rollout
-            with rollout.open("rb") as file:
-                rows = [json.loads(line) for line in file]
-            for row in rows:
-                if row["payload"].get("type") == "task_started":
-                    row["payload"]["fixture_provenance_changed"] = True
-            rollout.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            original = rollout.read_bytes()
+            # Change a historical record without changing its size or the final text.
+            revised = original.replace(b'"type": "task_started"', b'"type":  "task_started"', 1)
+            revised = revised.replace(b'"turn_id": "', b'"turn_id":"', 1)
+            self.assertEqual(len(revised), len(original))
+            self.assertNotEqual(revised, original)
+            rollout.write_bytes(revised)
+            self.server.save("event_msg", type="later", turn_id=active)
             return count
 
         with patch.object(recovery, "make_backups", side_effect=backups_then_change):
