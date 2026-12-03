@@ -24,7 +24,7 @@ from mailbox_store import Mailbox
 from notification_store import NotificationStore
 from notification_webhook import Webhook
 from oauth_server import build_app, build_production_app
-from test_deployment_acceptance import open_fixture_window
+from test_deployment_acceptance import fixture_runtime, open_fixture_window
 
 ORIGIN = "https://mailbox.example.test"
 KEY = b"fixture01234567890123456789012345"
@@ -480,9 +480,14 @@ class DeploymentToolWireTests(unittest.TestCase):
         self.cutover = uuid4().hex
         from deployment_acceptance import Acceptance
         self.state = Acceptance(self.root / Acceptance.filename)
+        self.adapter = self.root / "adapter" / "adapter.db"
+        self.adapter.parent.mkdir(mode=0o700)
+        self.runtime_identity = fixture_runtime()
         self.state.create(self.revision, self.cutover, self.family)
         self.app, events, provider = build_production_app(
-            ORIGIN, database, metadata, acceptance=self.state, revision=self.revision)
+            ORIGIN, database, metadata, acceptance=self.state, revision=self.revision,
+            adapter_db=self.adapter, runtime=lambda: self.runtime_identity)
+        self.events_server = events.state.mcp_server
         events.state.notification_dispatcher.start = AsyncMock()
         tools = MailboxOAuth(database, ORIGIN + "/mcp", metadata)
         now = int(time.time())
@@ -536,16 +541,49 @@ class DeploymentToolWireTests(unittest.TestCase):
                         token=token, modern=modern)
 
     def enable_fixture_echo(self):
-        from deployment_echo import PROBE_SESSION
-        # The session ID is fixed by the protocol, not chosen by the caller.
+        import sqlite3
+        from adapter.journal import Journal
+        from deployment_observations import LINKS
+
         self.message_store = Mailbox(self.root / "messages.db")
         with self.message_store.connect() as db:
-            db.execute("INSERT INTO sessions (session_id,name,created_at,updated_at) VALUES (?,?,?,?)",
-                       (PROBE_SESSION, "Fixture mailbox", "2026-01-01", "2026-01-01"))
-        self.message_store.send_prompt(PROBE_SESSION, "synthetic sensitive-looking prompt", "synthetic-other-request")
+            db.executemany("INSERT INTO sessions (session_id,name,created_at,updated_at) VALUES (?,?,?,?)",
+                           [(sid, "Fixture mailbox", "2026-01-01", "2026-01-01") for sid in LINKS])
+        self.message_store.send_prompt(next(iter(LINKS)), "synthetic sensitive-looking prompt", "synthetic-other-request")
+        Journal(self.adapter)
+        self.adapter.chmod(0o600)
+        with sqlite3.connect(self.adapter) as db:
+            db.executemany("INSERT INTO links VALUES (?,?,?,?,?,?)",
+                           [(sid, thread, "Fixture", "/socket", str(self.root), 0) for sid, thread in LINKS.items()])
         with self.state.transaction() as db:
             from deployment_acceptance import ECHO_REQUIRED
             db.execute("UPDATE cutover SET policy=? WHERE id=1", (ECHO_REQUIRED,))
+
+    def observe_fixture(self, token=None, exclude=()):
+        import sqlite3
+        from datetime import UTC, datetime
+        from deployment_observations import LINKS, MARKER
+
+        now = self.state.clock()
+        # The real tool enrichment uses wall clock; for fake-window fixtures use
+        # the same clock in that function while still exercising the real DB and handler.
+        current = datetime.fromtimestamp(now, UTC)
+        at = current.isoformat(timespec="microseconds")
+        with sqlite3.connect(self.adapter) as db:
+            db.executemany("INSERT OR REPLACE INTO health VALUES (?,?,?)", [(sid, "connected", at) for sid in LINKS])
+        with patch("mailbox_session_metadata.datetime", wraps=datetime) as wall:
+            wall.now.return_value = current
+            for name in ("ping", "list_sessions", "echo"):
+                if name in exclude:
+                    continue
+                args = {"message": MARKER + self.cutover} if name == "echo" else {}
+                result = self.rpc("/mcp", "tools/call", {"name": name, "arguments": args}, token=token or self.token)
+                self.assertFalse(result.json()["result"].get("isError", False))
+
+    def open_echo_window(self):
+        self.runtime_identity = fixture_runtime(self.state.clock())
+        open_fixture_window(self.state, self.revision, self.runtime_identity)
+        self.observe_fixture()
 
     def echo_message(self, op="probe", **changes):
         from deployment_echo import PREFIX
@@ -554,7 +592,7 @@ class DeploymentToolWireTests(unittest.TestCase):
 
     def test_exact_original_descriptors_and_stale_catalog_echo_roundtrip(self):
         self.enable_fixture_echo()
-        open_fixture_window(self.state, self.revision)
+        self.open_echo_window()
         provider_catalog = self.rpc("/mcp", "tools/list", token=self.token).json()["result"]["tools"]
         cache = provider_catalog[:6]
         expected = "7e9f2eb42164c71266603731ba2770ada4be938af4d53a9ae55bb2023434e780"
@@ -603,7 +641,7 @@ class DeploymentToolWireTests(unittest.TestCase):
     def test_echo_ack_requires_echo_probe_and_rejects_failed_fixed_lookup(self):
         from deployment_echo import PROBE_SESSION
         self.enable_fixture_echo()
-        open_fixture_window(self.state, self.revision)
+        self.open_echo_window()
         self.assertTrue(self.call(self.token).json()["result"]["isError"])
         self.assertTrue(self.echo_call(self.echo_message("ack", challenge="f" * 64), self.token)
                         .json()["result"]["isError"])
@@ -615,7 +653,7 @@ class DeploymentToolWireTests(unittest.TestCase):
         self.enable_fixture_echo()
         self.state.clock = lambda: self.echo_now
         self.echo_now = 100
-        open_fixture_window(self.state, self.revision)
+        self.open_echo_window()
         oauth = MailboxOAuth(self.root / "oauth.db", ORIGIN + "/mcp", metadata)
         other_family = uuid4().hex
         now = int(time.time())
@@ -636,7 +674,7 @@ class DeploymentToolWireTests(unittest.TestCase):
         from deployment_acceptance import Acceptance
 
         self.enable_fixture_echo()
-        open_fixture_window(self.state, self.revision)
+        self.open_echo_window()
         proof = self.echo_call(self.echo_message(), self.token).json()["result"]["structuredContent"]
         challenge = json.loads(proof["result"])["challenge"]
         self.assertTrue(self.call(self.token, {"cutover": self.cutover, "challenge": challenge})
@@ -658,7 +696,11 @@ class DeploymentToolWireTests(unittest.TestCase):
         self.state.clock = lambda: self.echo_now
         self.maintenance = FixtureMaintenance(self.root)
         self.maintenance.quiet = True
+        self.maintenance.acceptance_runtime = lambda: self.runtime_identity
+        verify = self.maintenance.verify_target
+        self.maintenance.verify_target = lambda: verify() or self.runtime_identity
         self.assertEqual(self.reopen_guard().step(), "remote")
+        self.observe_fixture()
 
     def reopen_guard(self):
         from deployment_acceptance import Acceptance
@@ -761,7 +803,8 @@ class DeploymentToolWireTests(unittest.TestCase):
                 raise RuntimeError()
 
         with patch.object(self.state, "transaction", interrupted), self.assertRaises(RuntimeError):
-            self.state.exchange(self.revision, self.family, challenge, self.cutover, echo=True)
+            self.state.exchange(self.revision, self.family, challenge, self.cutover, echo=True,
+                                runtime=lambda: self.runtime_identity)
         self.assertEqual(self.reopen_guard().step(), "remote")
         ack = self.echo_call(self.echo_message("ack", challenge=challenge), self.token).json()["result"]
         self.assertTrue(json.loads(ack["structuredContent"]["result"])["acknowledged"])
@@ -801,4 +844,59 @@ class DeploymentToolWireTests(unittest.TestCase):
                 db.execute("DELETE FROM echo_probes")
 
         self.maintenance.verify_target = local_verification
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+
+    def test_handler_observation_omissions_and_bad_results_prevent_receipt(self):
+        for kind in ("ping", "list_sessions", "echo"):
+            with self.subTest(kind=kind):
+                if kind == "ping":
+                    self.start_echo_guard()
+                with self.state.transaction() as db:
+                    db.execute("DELETE FROM observations")
+                self.observe_fixture(exclude=(kind,))
+                result = self.echo_call(self.echo_message(), self.token).json()["result"]
+                self.assertTrue(result["isError"])
+                self.assertEqual(self.reopen_guard().step(), "remote")
+        self.echo_now += 899
+        self.assertEqual(self.reopen_guard().step(), "remote")
+        self.echo_now += 1
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+
+    def test_old_health_and_stale_observations_do_not_issue_challenge(self):
+        self.enable_fixture_echo()
+        self.echo_now = 100
+        self.state.clock = lambda: self.echo_now
+        self.runtime_identity = fixture_runtime(200)
+        open_fixture_window(self.state, self.revision, self.runtime_identity)
+        self.observe_fixture()
+        self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+        self.echo_now = 201
+        self.observe_fixture()
+        value = self.echo_call(self.echo_message(), self.token).json()["result"]["structuredContent"]
+        self.assertEqual(len(json.loads(value["result"])["observations"]["list_sessions"]["value"]), 4)
+        self.echo_now += 91
+        self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+
+    def test_guard_detects_replaced_adapter_after_valid_ack(self):
+        self.start_echo_guard()
+        probe = json.loads(self.echo_call(self.echo_message(), self.token)
+                           .json()["result"]["structuredContent"]["result"])
+        self.assertTrue(json.loads(self.echo_call(self.echo_message("ack", challenge=probe["challenge"]), self.token)
+                                   .json()["result"]["structuredContent"]["result"])["acknowledged"])
+        self.runtime_identity["adapter"][2] += 1
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+
+    def test_registry_and_negative_handler_results_are_mandatory(self):
+        from unittest.mock import patch
+        from mcp import types
+        from mailbox_store import Mailbox
+
+        self.start_echo_guard()
+        with patch.object(Mailbox, "find_task", return_value={"found": False, "task": None}):
+            self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+        self.events_server.add_request_handler("tools/list", types.PaginatedRequestParams,
+                                               AsyncMock(return_value=types.ListToolsResult(
+                                                   tools=[types.Tool(name="fixture", inputSchema={"type":"object"})])))
+        self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+        self.echo_now += 900
         self.assertEqual(self.reopen_guard().step(), "rolled_back")

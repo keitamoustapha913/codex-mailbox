@@ -96,6 +96,7 @@ class FixtureHost(HostMaintenance):
         assert all(self.checks.probe(name) == "ready" for name in SERVICES)
         with self.db("messages") as db:
             assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        return self.acceptance_runtime()
 
 
 def wait_for(predicate):
@@ -173,6 +174,75 @@ class HostTests(unittest.TestCase):
             if registry.owned(name):
                 registry.stop(name)
 
+    def test_contract_wire_ack_after_actual_isolated_host_install(self):
+        import json
+        from datetime import UTC, datetime
+        from unittest.mock import AsyncMock
+        from starlette.testclient import TestClient
+        from adapter.journal import Journal
+        from deployment_echo import PREFIX
+        from deployment_acceptance import PROBE_SESSION
+        from deployment_observations import LINKS, MARKER
+        from mailbox_oauth import MailboxOAuth, SCOPE
+        from mailbox_store import Mailbox
+        from oauth_server import build_production_app
+        from test_dedicated_events import DedicatedEventsTests, ORIGIN, metadata
+
+        self.state = Acceptance(self.host.directory / "echo-contract.db")
+        self.state.create(self.target, self.cutover, self.family, allow_echo=True)
+        guard = Guard(self.state, self.host, self.target, wait_until=time.time() + 60,
+                      cutover_seconds=60, recovery_seconds=60, echo_required=True, cutover=self.cutover)
+        self.assertEqual(guard.step(), "remote")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+        self.assertEqual(self.host.registry.metadata("shared")["pid"], self.host.base_pid)
+
+        root = self.host.directory
+        messages, adapter, oauth_db = (root / name for name in ("wire-messages.db", "wire-adapter.db", "wire-oauth.db"))
+        mailbox = Mailbox(messages)
+        with mailbox.connect() as db:
+            db.executemany("INSERT INTO sessions (session_id,name,created_at,updated_at) VALUES (?,?,?,?)",
+                           [(sid, "fixture", "2026-01-01", "2026-01-01") for sid in LINKS])
+        mailbox.send_prompt(PROBE_SESSION, "synthetic input", "synthetic-only")
+        Journal(adapter)
+        with sqlite3.connect(adapter) as db:
+            rows = [(sid, thread, "fixture", "/synthetic", str(root), 0) for sid, thread in LINKS.items()]
+            db.executemany("INSERT INTO links VALUES (?,?,?,?,?,?)", rows)
+            health = datetime.now(UTC).isoformat()
+            db.executemany("INSERT INTO health VALUES (?,'connected',?)", [(sid, health) for sid in LINKS])
+
+        app, events, _ = build_production_app(ORIGIN, oauth_db, metadata, mailbox_db=messages,
+                                              adapter_db=adapter, acceptance=self.state, revision=self.target,
+                                              runtime=self.host.acceptance_runtime)
+        events.state.notification_dispatcher.start = AsyncMock()
+        oauth = MailboxOAuth(oauth_db, ORIGIN + "/mcp", metadata)
+        now = int(time.time())
+        with oauth.connect() as db:
+            token = oauth.issue(db, [SCOPE], self.family, now, now + 900).access_token
+        self.client = self.enterContext(TestClient(app, base_url=ORIGIN))
+
+        def call(name, args):
+            reply = DedicatedEventsTests.rpc(self, "/mcp", "tools/call", {"name": name, "arguments": args}, token=token)
+            return reply.json()["result"]
+
+        self.assertEqual(call("ping", {})["structuredContent"]["result"], "Local Codex Mailbox is online.")
+        self.assertEqual(len(call("list_sessions", {})["structuredContent"]["result"]), 4)
+        self.assertEqual(call("echo", {"message": MARKER + self.cutover})["structuredContent"]["result"],
+                         "Message received locally: " + MARKER + self.cutover)
+        prompt = {"op": "probe", "revision": self.target, "cutover": self.cutover}
+        probe = json.loads(call("echo", {"message": PREFIX + json.dumps(prompt)})["structuredContent"]["result"])
+        self.assertEqual(probe["deadline_unix"] - probe["opened_unix"], 900)
+        self.assertEqual(probe["checks"]["absent_session"], {"list_tasks": True, "find_task": True})
+        self.assertTrue(call("deployment_acceptance", {})["isError"])
+        prompt.update(op="ack", challenge=probe["challenge"])
+        receipt = json.loads(call("echo", {"message": PREFIX + json.dumps(prompt)})["structuredContent"]["result"])
+        self.assertTrue(receipt["acknowledged"])
+        self.assertEqual(guard.step(), "accepted")
+        self.assertEqual(guard.step(), "accepted")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+        with mailbox.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notification_events").fetchone()[0], 0)
+
     def test_selective_start_success_and_independent_cgroup_unit_configuration(self):
         guard = self.make_guard()
         self.assertEqual(guard.step(), "remote")
@@ -243,25 +313,33 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.original, [self.host.registry.metadata(n)["pid"] for n in SERVICES])
 
     def test_backup_retention_detects_missing_delivery_but_allows_later_rows(self):
-        tables = {
-            "messages": {"tasks": "task_id,session_id,status,report,prompt,request_id", "sessions": "id",
-                         "notification_events": "id", "notification_deliveries": "id",
-                         "notification_completion_intents": "id"},
-            "journal": {"links": "id", "dispatches": "id", "history_scans": "id"},
-        }
-        for kind, table_map in tables.items():
+        from mailbox_store import Mailbox
+        from notification_store import NotificationStore
+
+        path = self.host.root / FILES["messages"]
+        Mailbox(path)
+        store = NotificationStore(path)
+        with store.connect() as db:
+            db.execute("""INSERT INTO notification_events VALUES
+                          ('old', 'fixture', 'fixture', 'mailbox.report_ready',
+                           '2099-01-01', 1, '{}')""")
+        with sqlite3.connect(self.host.root / FILES["journal"]) as db:
+            for table in ("links", "dispatches", "history_scans"):
+                db.execute(f"CREATE TABLE {table} (id)")
+                db.execute(f"INSERT INTO {table} VALUES ('old')")
+        for kind in ("events", "tools"):
             with sqlite3.connect(self.host.root / FILES[kind]) as db:
-                for table, columns in table_map.items():
-                    names = columns.split(",")
-                    db.execute(f"CREATE TABLE {table} ({','.join(names)})")
-                    db.execute(f"INSERT INTO {table} VALUES ({','.join('?' for _ in names)})", ['old'] * len(names))
+                db.execute("CREATE TABLE credentials (family,client_id,resource,scopes,expires,kind)")
         self.host.backup()
-        with sqlite3.connect(self.host.root / FILES["messages"]) as db:
-            db.execute("INSERT INTO notification_deliveries VALUES ('new')")
+        self.host.write("recovery-receipts.json", {})
+        with store.connect() as db:
+            db.execute("""INSERT INTO notification_events VALUES
+                          ('new', 'new-fixture', 'fixture', 'mailbox.report_ready',
+                           '2099-01-01', 1, '{}')""")
         self.host.verify_rows()
-        with sqlite3.connect(self.host.root / FILES["messages"]) as db:
-            db.execute("DELETE FROM notification_deliveries WHERE id='old'")
-        with self.assertRaisesRegex(MaintenanceError, "preserved_database_rows_changed"):
+        with store.connect() as db:
+            db.execute("DELETE FROM notification_events WHERE event_id='old'")
+        with self.assertRaisesRegex(MaintenanceError, "notification_history_drift"):
             self.host.verify_rows()
 
     def test_wait_expiry_during_last_fresh_check_does_not_close_admission(self):

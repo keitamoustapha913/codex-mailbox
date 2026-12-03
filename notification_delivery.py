@@ -51,6 +51,7 @@ class NotificationDispatcher:
         self.batch_size = batch_size
         self.clock = clock
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        self.pulse = None
         self._stop_event: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._last = {"attempted": 0, "delivered": 0, "retrying": 0, "failed": 0}
@@ -88,6 +89,8 @@ class NotificationDispatcher:
         while not stop_event.is_set():
             try:
                 await self.dispatch_once()
+                if self.pulse is not None:
+                    self.pulse()
             except asyncio.CancelledError:
                 raise
             except Exception:

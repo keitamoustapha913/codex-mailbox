@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -20,9 +20,12 @@ from adapter.dispatcher import read_binding
 from adapter.journal import Link
 from adapter.rpc_client import RpcClient
 from deployment_acceptance import Acceptance
+from deployment_observations import HEALTH_MAX_AGE, LINKS, fresh_health, runtime as deployment_runtime
+from deployment_preservation import grant_history, notification_history, recovery_receipts
 from mailbox_manager import Stack, load_origin, write_atomic
 from mailbox_oauth import CHATGPT_CLIENT, event_grant_live_readonly
 from mailbox_processes import ProcessRegistry
+from mailbox_session_metadata import observed_time
 from mailbox_stack_checks import StackChecks
 
 
@@ -34,14 +37,6 @@ FILES = {
 }
 SERVICES = ("mailbox", "adapter")
 WORK = "'completed','failed','interrupted'"
-LINKS = {
-    "b570197c7b724a8ea4d928154d756235": "01a22c0e-bb77-7f00-9917-89d539508770",
-    "7bc030bea41d4824a453be021379a4f2": "01a22eb1-0e76-72b2-9a4d-1c44bc1b3ed1",
-    "366e76e6f4d64d4196507c162607a000": "01a22bc2-4b0e-7af2-85fe-0bbff7284e22",
-    "0cf367f6b4e9425b900e81364fc61853": "01a22bc7-b8ec-7d31-8c10-fd7d43022545",
-}
-
-
 BRANCHES = {
     "b570197c7b724a8ea4d928154d756235": "main",
     "7bc030bea41d4824a453be021379a4f2": None,
@@ -167,16 +162,30 @@ class HostMaintenance:
                                      AND d.state='delivered' LIMIT 1""", (self.plan["task"], sid)).fetchone()
         return [sid, principal, epoch], quiet, bool(delivered)
 
+    def correlated_report(self, m, j, task, expected=None):
+        row = m.execute("""SELECT status,report IS NOT NULL,session_id,adapter_owned FROM tasks
+                           WHERE task_id=?""", (task,)).fetchone()
+        corr = j.execute("""SELECT state,session_id,thread_id,client_id,turn_id,user_item_id,final_item_id
+                            FROM dispatches WHERE task_id=?""", (task,)).fetchone()
+        return bool(row and corr and row[0] == corr[0] == "completed" and row[1] and row[3]
+                and corr[1] == row[2] == self.plan["session"] and corr[2] == LINKS.get(row[2])
+                and corr[3] == task and all(corr[4:])
+                and (expected is None or list(corr[4:6]) == expected))
+
+    def readiness(self):
+        ready = self.saved("remote-ready.json")
+        require(set(ready) == {"cutover", "target", "task", "turn_and_user"}
+                and ready["cutover"] == self.plan["cutover"] and ready["target"] == self.plan["target"]
+                and ready["task"] != self.plan["task"], "readiness_mismatch")
+        return ready
+
     def handoff_quiet(self):
-        task = self.plan["task"]
+        if not self.path("remote-ready.json").exists():
+            return False
         with self.db("messages") as m, self.db("journal") as j:
-            row = m.execute("""SELECT status,report IS NOT NULL,session_id,adapter_owned FROM tasks
-                               WHERE task_id=?""", (task,)).fetchone()
-            corr = j.execute("""SELECT state,session_id,thread_id,client_id,turn_id,user_item_id,final_item_id
-                                FROM dispatches WHERE task_id=?""", (task,)).fetchone()
-            if not (row and corr and row[0] == corr[0] == "completed" and row[1] and row[3]
-                    and corr[1] == row[2] == self.plan["session"] and corr[2] == LINKS.get(row[2])
-                    and corr[3] == task and all(corr[4:])):
+            ready = self.readiness()
+            if (not self.correlated_report(m, j, self.plan["task"])
+                    or not self.correlated_report(m, j, ready["task"], ready["turn_and_user"])):
                 return False
             if (m.execute(f"SELECT 1 FROM tasks WHERE status NOT IN ({WORK}) LIMIT 1").fetchone()
                     or j.execute(f"""SELECT 1 FROM dispatches WHERE state NOT IN ({WORK},'abandoned')
@@ -248,8 +257,6 @@ class HostMaintenance:
         self.revisions()
         if not self.path("remote-ready.json").exists() or not self.handoff_quiet():
             return False
-        remote = self.saved("remote-ready.json")
-        require(remote == {"cutover": self.plan["cutover"], "target": self.plan["target"]}, "readiness_mismatch")
         self.protected()
         self.integrity()
         return self.families() == self.plan["families"]
@@ -298,6 +305,8 @@ class HostMaintenance:
             os.fsync(fd)
         finally:
             os.close(fd)
+        if not self.fixture:
+            self.write("recovery-receipts.json", recovery_receipts(Path.home()))
         self.write("backup-complete.json", {"at": stamp(), "databases": sorted(FILES)})
 
     def install(self):
@@ -384,39 +393,69 @@ class HostMaintenance:
                             and asm.json().get("client_id_metadata_document_supported") is True
                             and asm.json().get("code_challenge_methods_supported") == ["S256"]
                             and all(r.json().get("scopes_supported") == [scope] for r in (prm, asm)), "mcp_metadata")
-                    for method in ("initialize", "server/discover"):
+                    methods = [("initialize", {}), ("server/discover", {})]
+                    if scope == "mailbox:tools":
+                        methods += [("tools/list", {}), ("tools/call", {"name": "ping", "arguments": {}})]
+                    for method, params in methods:
                         headers = {"Accept": "application/json, text/event-stream"}
                         if method == "server/discover":
                             headers.update({"Mcp-Method": method, "MCP-Protocol-Version": "2026-07-28"})
                         response = client.post(path, headers=headers,
-                                               json={"jsonrpc": "2.0", "id": 1, "method": method, "params": {}})
+                                               json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
                         challenge = response.headers.get("www-authenticate", "")
                         require(response.status_code == 401 and f'scope="{scope}"' in challenge
                                 and f'resource_metadata="{self.origin}/.well-known/oauth-protected-resource{path}"'
                                 in challenge, "mcp_challenge")
 
+    def acceptance_runtime(self):
+        try:
+            return deployment_runtime(self.runtime)
+        except (OSError, ValueError, KeyError):
+            return None
+
     def verify(self, *, target):
-        require(self.protected() >= len(LINKS), "adapter_sockets")
-        started = self.saved("stopping.json")["time"]
-        with self.db("journal") as db:
-            health = {sid for (sid,) in db.execute(
-                "SELECT session_id FROM health WHERE status='connected' AND updated_at>=?", (started,))}
-        require(health == set(LINKS), "adapter_link_health")
+        identity = self.acceptance_runtime()
+        require(identity is not None and self.protected() >= len(LINKS), "adapter_sockets")
+        self.runtime_health(identity, target=target)
         self.integrity()
         require(self.families() == self.plan["families"] and self.ledger()[0] == self.saved("host.json")["ledger"],
                 "grant_or_subscription_drift")
-        if target:
-            require(self.checkout() == self.plan["target"], "target_revision_drift")
         self.verify_rows()
         self.routes()
+        head = self.checkout()
+        if target:
+            require(head == self.plan["target"], "target_revision_drift")
+        elif head != self.plan["base"]:
+            require(self.git("rev-parse", head + "^") == self.plan["target"]
+                    and self.git("rev-parse", head + "^{tree}") == self.git("rev-parse", self.plan["base"] + "^{tree}"),
+                    "rollback_checkout_ambiguous")
+        require(identity == self.acceptance_runtime(), "runtime_replaced")
+        self.runtime_health(identity, target=target)
+        return identity
+
+    def runtime_health(self, identity, *, target):
+        with self.db("journal") as db:
+            rows = db.execute("SELECT session_id,status,updated_at FROM health").fetchall()
+        now = time.time()
+        health = {sid for sid, status, updated in rows
+                  if status == "connected" and (at := observed_time(updated)) is not None
+                  and fresh_health(at.timestamp(), identity, now)}
+        require(health == set(LINKS), "adapter_link_health")
+        if target:
+            try:
+                path = self.runtime / "dispatcher-health.json"
+                private(path)
+                proof = json.loads(path.read_text())
+                ready = (proof["http"] == identity["mailbox"] and 0 <= now - proof["at"] <= HEALTH_MAX_AGE)
+            except (OSError, ValueError, KeyError, TypeError):
+                ready = False
+            require(ready, "dispatcher_health")
 
     def verify_rows(self):
         if not self.path("backup-complete.json").exists():
             return
         stable = {
-            "messages": {"tasks": "task_id,session_id,status,report,prompt,request_id", "sessions": "*",
-                         "notification_events": "*", "notification_deliveries": "*",
-                         "notification_completion_intents": "*"},
+            "messages": {"tasks": "*", "sessions": "*"},
             "journal": {"links": "*", "dispatches": "*", "history_scans": "*"},
         }
         for kind, tables in stable.items():
@@ -427,18 +466,31 @@ class HostMaintenance:
                     missing = live.execute(f"""SELECT {columns} FROM backup.{table}
                                              EXCEPT SELECT {columns} FROM main.{table} LIMIT 1""").fetchone()
                     require(missing is None, "preserved_database_rows_changed")
+                if kind == "messages":
+                    now = datetime.now(timezone.utc)
+                    retention = live.execute("SELECT retention_seconds FROM backup.notification_settings").fetchone()[0]
+                    cutoff = (now - timedelta(seconds=retention)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    require(notification_history(live, stamp(), cutoff), "notification_history_drift")
+        for kind in ("tools", "events"):
+            with self.db(kind) as live:
+                backup = self.path("backups") / (kind + ".db")
+                private(backup)
+                live.execute("ATTACH DATABASE ? AS backup", (backup.as_uri() + "?mode=ro",))
+                require(grant_history(live, time.time()), "grant_history_drift")
+        current = recovery_receipts(Path.home())
+        require(all(current.get(name) == digest for name, digest in self.saved("recovery-receipts.json").items()),
+                "recovery_receipt_drift")
 
     def verify_target(self):
-        self.verify_after_reconnect(target=True)
+        return self.verify_after_reconnect(target=True)
 
     def verify_after_reconnect(self, *, target):
         until = time.monotonic() + 12
         while True:
             try:
-                self.verify(target=target)
-                return
+                return self.verify(target=target)
             except MaintenanceError as error:
-                if str(error) not in {"adapter_link_health", "adapter_sockets"} or time.monotonic() >= until:
+                if str(error) not in {"adapter_link_health", "adapter_sockets", "dispatcher_health"} or time.monotonic() >= until:
                     raise
                 # Existing workers reconnect without changing the link or
                 # resuming an existing client merely to verify it.

@@ -10,7 +10,8 @@ from mcp.server.lowlevel import Server
 from starlette.concurrency import run_in_threadpool
 
 from deployment_acceptance import AcceptanceError
-from deployment_echo import exchange as deployment_echo, reserved_echo
+from deployment_echo import exchange as deployment_echo, parse as parse_deployment_echo, reserved_echo
+from deployment_observations import MARKER, registry_evidence
 from mailbox_store import (
     DEFAULT_TASK_LIMIT, MAX_REQUEST_ID_BYTES, MAX_TASK_LIMIT, Mailbox, MailboxError, RequestIdConflict,
 )
@@ -173,7 +174,7 @@ async def submit_tool(mailbox: Mailbox, args: dict) -> types.CallToolResult:
 
 
 def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Path | None = None,
-                   *, acceptance=None, revision=None, family=None) -> None:
+                   *, acceptance=None, revision=None, family=None, runtime=None, events_catalog=None) -> None:
     # Keep `scope` in the signature for compatibility with callers; the stable catalog's
     # security metadata uses the single mailbox tools scope.
     tools = [tool.model_copy(update={"meta": {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]}})
@@ -189,6 +190,8 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
 
     async def call_tool(_context, params: types.CallToolRequestParams):
         args = params.arguments or {}
+        eligible = family() if family is not None else None
+        started = acceptance.clock() if acceptance is not None and eligible else None
         try:
             if params.name == "ping":
                 result: Any = ping()
@@ -199,8 +202,19 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
                     if set(args) != {"message"}:
                         raise ToolFailure("Deployment acceptance unavailable or invalid.")
                     try:
+                        request = parse_deployment_echo(message)
+                        attested = None
+                        if request["op"] == "probe":
+                            if events_catalog is None:
+                                raise AcceptanceError()
+                            tool_handler = server.get_request_handler("tools/list")
+                            if tool_handler is None:
+                                raise AcceptanceError()
+                            attested = registry_evidence(await tool_handler.handler(_context, types.PaginatedRequestParams()),
+                                                         await events_catalog())
                         result = await run_in_threadpool(
-                            deployment_echo, message, acceptance, revision, family() if family else None, mailbox)
+                            deployment_echo, message, acceptance, revision, eligible,
+                            mailbox, runtime, attested)
                     except (AcceptanceError, MailboxError, OSError, sqlite3.Error):
                         raise ToolFailure("Deployment acceptance unavailable or invalid.") from None
                 else:
@@ -253,10 +267,18 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
             content = [types.TextContent(text=json.dumps(item, ensure_ascii=False)) for item in result]
         else:
             content = [types.TextContent(text=json.dumps(structured, ensure_ascii=False))]
-        return types.CallToolResult(
-            content=content,
-            structuredContent=structured,
-        )
+        response = types.CallToolResult(content=content, structuredContent=structured)
+        marker = args.get("message") if params.name == "echo" else None
+        if (eligible and acceptance is not None and runtime is not None
+                and (params.name in {"ping", "list_sessions"}
+                     or (isinstance(marker, str) and len(marker) == len(MARKER) + 32 and marker.startswith(MARKER)))):
+            try:
+                await run_in_threadpool(acceptance.observe, revision, eligible, params.name, result, runtime,
+                                        started=started, marker=marker)
+            except (AcceptanceError, OSError, sqlite3.Error, ValueError):
+                # Ordinary tool semantics are invariant. Missing evidence blocks the probe.
+                pass
+        return response
 
     server.add_request_handler("tools/list", types.PaginatedRequestParams, list_tools)
     server.add_request_handler("tools/call", types.CallToolRequestParams, call_tool)

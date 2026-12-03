@@ -11,12 +11,17 @@ FAMILY = "b" * 32
 CUTOVER = "c" * 32
 
 
-def open_fixture_window(state, revision):
+def fixture_runtime(now=100):
+    return {"mailbox": [101, Acceptance.boot(), 1001, now - 1],
+            "adapter": [102, Acceptance.boot(), 1002, now - 1]}
+
+
+def open_fixture_window(state, revision, runtime=None):
     with state.transaction() as db:
         db.execute("UPDATE cutover SET phase='local_checks', phase_deadline=? WHERE phase='prepared'",
                    (state.clock() + 60,))
         policy = state.policy(state.row(db))
-    state.begin(revision, policy=policy)
+    state.begin(revision, policy=policy, runtime=runtime)
 
 
 class AcceptanceTests(unittest.TestCase):

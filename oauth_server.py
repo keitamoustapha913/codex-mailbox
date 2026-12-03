@@ -10,6 +10,7 @@ import re
 import sqlite3
 import stat
 import subprocess
+import time
 from urllib.parse import parse_qs, urlsplit
 from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -49,7 +50,8 @@ from mailbox_oauth import (
 )
 from mailbox_store import STATE_DIRECTORY as MESSAGE_STATE_DIRECTORY, Mailbox, mailbox_database
 from mailbox_session_metadata import ADAPTER_STATE_DIRECTORY, read_bindings
-from deployment_acceptance import Acceptance
+from deployment_acceptance import Acceptance, AcceptanceError
+from deployment_observations import MARKER, runtime as deployment_runtime
 from deployment_echo import reserved_echo
 from mailbox_tools import DEPLOYMENT_TOOL, register_tools
 from notification_store import NotificationStore
@@ -290,10 +292,11 @@ class MailboxHTTPPolicy:
         params = document.get("params") if isinstance(document, dict) else None
         arguments = params.get("arguments") if isinstance(params, dict) else None
         name = params.get("name") if isinstance(params, dict) else None
-        echo_acceptance = (name == "echo" and isinstance(arguments, dict)
-                           and reserved_echo(arguments.get("message")))
+        message = arguments.get("message") if name == "echo" and isinstance(arguments, dict) else None
+        echo_acceptance = reserved_echo(message) or (isinstance(message, str)
+                          and len(message) == len(MARKER) + 32 and message.startswith(MARKER))
         if (self.mcp_path == "/mcp" and method == "tools/call" and SCOPE in granted
-                and (name == DEPLOYMENT_TOOL or echo_acceptance)):
+                and (name in {DEPLOYMENT_TOOL, "ping", "list_sessions"} or echo_acceptance)):
             try:
                 row = self.provider.lookup(token, "access")
                 if row is not None and row["resource"] == self.provider.resource and SCOPE in row["scopes"].split():
@@ -312,7 +315,8 @@ class MailboxHTTPPolicy:
 def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = load_chatgpt_metadata,
               *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
               notification_store: NotificationStore | None = None, events_rpc: EventsRPC | None = None,
-              profile: str = "legacy", acceptance: Acceptance | None = None, revision: str | None = None):
+              profile: str = "legacy", acceptance: Acceptance | None = None, revision: str | None = None,
+              runtime=None, events_catalog=None):
     origin = https_origin(origin)
     if profile not in {"legacy", "tools", "events"}:
         raise ValueError("Unknown mailbox profile")
@@ -356,7 +360,7 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
     if not dedicated:
         register_tools(mcp, mailbox, SCOPE, adapter_db,
                        acceptance=acceptance if profile == "tools" else None,
-                       revision=revision, family=current_tools_family.get)
+                       revision=revision, family=current_tools_family.get, runtime=runtime, events_catalog=events_catalog)
     webhook = Webhook({"connectors.api.openai.com"})
     eligible_sessions = lambda _principal: _eligible_linked_sessions(mailbox, adapter_db)
 
@@ -599,6 +603,7 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
     dispatcher = NotificationDispatcher(notification_store, provider, webhook,
                                         eligible_sessions=eligible_sessions)
     app.state.notification_dispatcher = dispatcher
+    app.state.mcp_server = mcp
     underlying_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
@@ -617,12 +622,22 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
 
 def build_production_app(origin: str, database: Path, metadata_loader: MetadataLoader = load_chatgpt_metadata,
                          *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
-                         acceptance: Acceptance | None = None, revision: str | None = None):
+                         acceptance: Acceptance | None = None, revision: str | None = None,
+                         runtime=None, dispatcher_pulse=None):
     """Route two exact resources and issuers on one listener, with one dispatcher."""
     if mailbox_db is None:
         mailbox_db = database.with_name("messages.db")
+    async def events_catalog():
+        if events is None:
+            raise AcceptanceError()
+        handler = events.state.mcp_server.get_request_handler("tools/list")
+        if handler is None:
+            raise AcceptanceError()
+        return await handler.handler(None, types.PaginatedRequestParams())
+
     tools, _ = build_app(origin, database, metadata_loader, mailbox_db=mailbox_db,
-                         adapter_db=adapter_db, profile="tools", acceptance=acceptance, revision=revision)
+                         adapter_db=adapter_db, profile="tools", acceptance=acceptance, revision=revision,
+                         runtime=runtime, events_catalog=events_catalog)
     events_database = database.with_name(EVENTS_DATABASE)
     try:
         tools.state.notification_store.retire_legacy_subscriptions(EVENTS_PRINCIPAL_PREFIX)
@@ -631,6 +646,7 @@ def build_production_app(origin: str, database: Path, metadata_loader: MetadataL
         events, provider = build_app(origin, events_database, metadata_loader, mailbox_db=mailbox_db,
                                      adapter_db=adapter_db, profile="events",
                                      notification_store=tools.state.notification_store)
+        events.state.notification_dispatcher.pulse = dispatcher_pulse
     except (OSError, sqlite3.Error, ValueError):
         logging.getLogger("uvicorn.error").warning("Dedicated Events resource unavailable. Check its private OAuth database.")
         events, provider = None, None
@@ -708,10 +724,25 @@ def main() -> None:
                 ).strip()
             except (OSError, subprocess.SubprocessError):
                 revision = None
+            runtime_dir = Path(__file__).resolve().parent / ".mailbox_runtime"
+
+            def runtime():
+                identity = deployment_runtime(runtime_dir)
+                return identity if identity and identity["mailbox"][0] == os.getpid() else None
+
+            def dispatcher_pulse():
+                from mailbox_manager import write_atomic
+
+                identity = runtime()
+                if identity is not None:
+                    write_atomic(runtime_dir / "dispatcher-health.json",
+                                 json.dumps({"http": identity["mailbox"], "at": time.time()}) + "\n", 0o600)
+
             app, _, _ = build_production_app(
                 origin, database, mailbox_db=mailbox_database(args.mailbox_state_dir),
                 adapter_db=args.adapter_state_dir / "adapter.db",
                 acceptance=Acceptance(database.with_name(Acceptance.filename)), revision=revision,
+                runtime=runtime, dispatcher_pulse=dispatcher_pulse,
             )
         else:
             messages_db = mailbox_database(args.mailbox_state_dir)

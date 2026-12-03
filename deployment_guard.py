@@ -120,8 +120,11 @@ class Guard:
             self._check_deadline()
             with self._row() as (db, _):
                 db.execute("UPDATE cutover SET phase='local_checks' WHERE id=1")
-            self.maintenance.verify_target()
-            self.state.begin(self.revision, policy=self.policy)
+            identity = self.maintenance.verify_target()
+            runtime = self.maintenance.acceptance_runtime() if self.policy == ECHO_REQUIRED else None
+            if runtime != identity and self.policy == ECHO_REQUIRED:
+                raise AcceptanceError()
+            self.state.begin(self.revision, policy=self.policy, runtime=runtime)
             return "remote"
         except Exception:
             return self._restore()
@@ -137,9 +140,12 @@ class Guard:
                     return phase
                 if phase == "remote":
                     receipt = self.state.receipt_valid(db, row, self.policy)
-                    if receipt:
+                    runtime_valid = (self.policy == DEDICATED
+                                     or ("runtime" in row.keys()
+                                         and self.state._runtime(row, self.maintenance.acceptance_runtime())))
+                    if receipt and runtime_valid:
                         phase = "confirm_local"
-                    elif self.state.window_valid(row, now):
+                    elif runtime_valid and self.state.window_valid(row, now):
                         return "remote"
                     else:
                         # Serialize expiry against acknowledgement ingestion.
@@ -165,11 +171,14 @@ class Guard:
                     return self._cutover()
                 if phase == "confirm_local":
                     try:
-                        self.maintenance.verify_target()
+                        identity = self.maintenance.verify_target()
                     except Exception:
                         return self._restore()
                     with self._row() as (db, row):
-                        if self.state.receipt_valid(db, row, self.policy):
+                        if (self.state.receipt_valid(db, row, self.policy)
+                                and (self.policy == DEDICATED
+                                     or (self.state._runtime(row, identity)
+                                         and identity == self.maintenance.acceptance_runtime()))):
                             db.execute("UPDATE cutover SET phase='accepted', phase_deadline=NULL WHERE id=1")
                             return "accepted"
                     return self._restore()

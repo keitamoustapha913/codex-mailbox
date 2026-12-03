@@ -67,6 +67,17 @@ class SubmissionDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(MailboxError):
             self.box.find_task(self.session, "Case sensitive")
 
+    async def test_same_request_key_in_two_registered_sessions_stays_scoped(self):
+        key = "synthetic-shared-idempotency-key"
+        left = self.box.send_prompt(self.session, "fixture left", key)["task_id"]
+        right = self.box.send_prompt(self.other, "fixture right", key)["task_id"]
+        self.assertNotEqual(left, right)
+        for sid, expected in ((self.session, left), (self.other, right)):
+            lookup = await self.call("find_task", session_id=sid, request_id=key)
+            listing = await self.call("list_tasks", session_id=sid, limit=1)
+            self.assertEqual(lookup.structured_content["task"]["task_id"], expected)
+            self.assertEqual(listing.structured_content["tasks"][0]["task_id"], expected)
+
     async def test_commit_and_lost_ack_find_and_retry(self):
         # Drop the response on the caller side after a tool call completes.
         await self.call("send_prompt", session_id=self.session, prompt="lost ACK", request_id="once")

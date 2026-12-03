@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from deployment_acceptance import Acceptance, AcceptanceError
 from deployment_guard import Guard, TERMINAL
+from deployment_observations import LINKS
 from deployment_host import HostMaintenance, MaintenanceError, private, require
 from deployment_systemd import cgroup, current_worker, desktop, guard_options, heartbeat, unit_status
 
@@ -174,10 +175,14 @@ def main():
     p.add_argument("--wait-seconds", type=int, default=600)
     p.add_argument("--allow-echo-acceptance", action="store_true",
                    help="Allow fixed authenticated task probes through echo and defer direct catalog verification, only after owner approval.")
-    for name in ("register", "ready", "status", "cancel", "run", "launch", "cleanup"):
+    for name in ("register", "ready", "status", "cancel", "run", "launch", "cleanup", "archive-terminal"):
         p = sub.add_parser(name)
         p.add_argument("directory", type=Path)
         if name == "ready":
+            p.add_argument("--cutover", required=True)
+            p.add_argument("--readiness-task", required=True)
+        if name == "archive-terminal":
+            p.add_argument("--archive-directory", required=True, type=Path)
             p.add_argument("--cutover", required=True)
         if name == "launch":
             p.add_argument("mode", choices=("baseline", "target"))
@@ -191,13 +196,46 @@ def main():
             if args.action == "register":
                 register(host, state)
             elif args.action == "ready":
-                status = guard.status()
-                require(status["phase"] == "prepared" and time.time() < host.plan["expires"]
-                        and args.cutover == host.plan["cutover"], "readiness_outside_prepared_window")
-                heartbeat(host, unit_name(host.plan))
-                host.write("remote-ready.json", {"cutover": args.cutover, "target": host.plan["target"]})
+                with state.locked():
+                    status = guard.status()
+                    require(status["phase"] == "prepared" and time.time() < host.plan["expires"]
+                            and args.cutover == host.plan["cutover"], "readiness_outside_prepared_window")
+                    heartbeat(host, unit_name(host.plan))
+                    require(re.fullmatch(r"[a-f0-9]{32}", args.readiness_task)
+                            and args.readiness_task != host.plan["task"] and not host.path("remote-ready.json").exists(),
+                            "readiness_task_invalid_or_already_recorded")
+                    with host.db("messages") as db, host.db("journal") as journal:
+                        row = db.execute("""SELECT session_id,adapter_owned FROM tasks
+                                            WHERE task_id=? AND status='running'""",
+                                         (args.readiness_task,)).fetchone()
+                        turn = journal.execute("""SELECT turn_id,user_item_id FROM dispatches
+                            WHERE task_id=? AND client_id=? AND session_id=? AND thread_id=? AND state='running'""",
+                            (args.readiness_task, args.readiness_task, host.plan["session"],
+                             LINKS.get(host.plan["session"]))).fetchone()
+                        require(row == (host.plan["session"], 1) and turn and all(turn),
+                                "readiness_task_not_correlated")
+                    host.write("remote-ready.json", {"cutover": args.cutover, "target": host.plan["target"],
+                                                     "task": args.readiness_task, "turn_and_user": list(turn)})
             elif args.action == "cancel":
                 guard.cancel()
+            elif args.action == "archive-terminal":
+                from deployment_archive import archive_terminal
+
+                prior = host.saved("status.json")
+                require(args.cutover == host.plan["cutover"] == prior.get("cutover")
+                        and prior.get("revision") == host.plan["target"] and prior.get("phase") in TERMINAL,
+                        "terminal_evidence_mismatch")
+
+                def worker_exited():
+                    status = unit_status(host.run, unit_name(host.plan))
+                    return (status.get("LoadState") == "not-found"
+                            or (status.get("Transient") == "yes" and status.get("MainPID") == "0"
+                                and status.get("ActiveState") in {"active", "inactive", "failed"}))
+
+                archived = archive_terminal(state, args.archive_directory.absolute(), args.cutover,
+                                            manager_lock=host.exclusive, worker_exited=worker_exited)
+                print(json.dumps({"phase": prior["phase"], "cutover": args.cutover, "archive": str(archived)}))
+                return
             elif args.action == "cleanup":
                 require(guard.status()["phase"] in TERMINAL, "deployment_still_recovering")
                 name = unit_name(host.plan)
