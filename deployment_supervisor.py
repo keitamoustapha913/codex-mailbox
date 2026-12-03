@@ -44,7 +44,8 @@ def objects(directory):
     host = HostMaintenance(root, directory, plan)
     state = Acceptance(root / ".mailbox_oauth" / Acceptance.filename)
     guard = Guard(state, host, plan["target"], wait_until=plan["expires"],
-                  cutover_seconds=240, recovery_seconds=240)
+                  cutover_seconds=240, recovery_seconds=240,
+                  echo_required=plan.get("allow_echo") is True, cutover=plan["cutover"])
     return host, state, guard
 
 

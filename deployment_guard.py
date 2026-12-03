@@ -8,7 +8,7 @@ the current databases. No host action is registered by importing this module.
 from contextlib import contextmanager
 from typing import ContextManager, Protocol
 
-from deployment_acceptance import Acceptance, AcceptanceError
+from deployment_acceptance import Acceptance, AcceptanceError, DEDICATED, ECHO_REQUIRED
 
 
 class Maintenance(Protocol):
@@ -39,12 +39,15 @@ TERMINAL = frozenset({"accepted", "aborted", "rolled_back"})
 
 class Guard:
     def __init__(self, state: Acceptance, maintenance: Maintenance, revision: str,
-                 *, wait_until: float, cutover_seconds: int, recovery_seconds: int):
+                 *, wait_until: float, cutover_seconds: int, recovery_seconds: int, echo_required: bool = False,
+                 cutover: str | None = None):
         if not (0 < cutover_seconds <= 600 and 0 < recovery_seconds <= 600):
             raise ValueError("Invalid maintenance deadline.")
         self.state = state
         self.maintenance = maintenance
         self.revision = revision
+        self.policy = ECHO_REQUIRED if echo_required else DEDICATED
+        self.cutover = cutover
         self.wait_until = wait_until
         self.cutover_seconds = cutover_seconds
         self.recovery_seconds = recovery_seconds
@@ -53,7 +56,7 @@ class Guard:
     def _row(self):
         with self.state.transaction() as db:
             row = self.state.row(db)
-            if row["revision"] != self.revision:
+            if row["revision"] != self.revision or (self.cutover is not None and row["cutover"] != self.cutover):
                 raise AcceptanceError()
             yield db, row
 
@@ -118,7 +121,7 @@ class Guard:
             with self._row() as (db, _):
                 db.execute("UPDATE cutover SET phase='local_checks' WHERE id=1")
             self.maintenance.verify_target()
-            self.state.begin(self.revision)
+            self.state.begin(self.revision, policy=self.policy)
             return "remote"
         except Exception:
             return self._restore()
@@ -133,8 +136,7 @@ class Guard:
                 if phase in TERMINAL:
                     return phase
                 if phase == "remote":
-                    receipt = (row["received"] is not None
-                               and row["opened"] <= row["received"] < row["deadline"])
+                    receipt = self.state.receipt_valid(db, row, self.policy)
                     if receipt:
                         phase = "confirm_local"
                     elif self.state.window_valid(row, now):
@@ -143,7 +145,7 @@ class Guard:
                         # Serialize expiry against acknowledgement ingestion.
                         db.execute("""UPDATE cutover SET phase='rolling_back', phase_deadline=?,
                                    challenge=NULL WHERE id=1""", (now + self.recovery_seconds,))
-                if phase == "prepared" and now >= self.wait_until:
+                if phase == "prepared" and (now >= self.wait_until or self.state.policy(row) != self.policy):
                     db.execute("UPDATE cutover SET phase='aborted' WHERE id=1")
                     return "aborted"
 
@@ -166,6 +168,9 @@ class Guard:
                         self.maintenance.verify_target()
                     except Exception:
                         return self._restore()
-                    self._phase("accepted")
-                    return "accepted"
+                    with self._row() as (db, row):
+                        if self.state.receipt_valid(db, row, self.policy):
+                            db.execute("UPDATE cutover SET phase='accepted', phase_deadline=NULL WHERE id=1")
+                            return "accepted"
+                    return self._restore()
                 return self._restore()

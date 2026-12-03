@@ -15,7 +15,8 @@ def open_fixture_window(state, revision):
     with state.transaction() as db:
         db.execute("UPDATE cutover SET phase='local_checks', phase_deadline=? WHERE phase='prepared'",
                    (state.clock() + 60,))
-    state.begin(revision)
+        policy = state.policy(state.row(db))
+    state.begin(revision, policy=policy)
 
 
 class AcceptanceTests(unittest.TestCase):

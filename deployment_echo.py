@@ -3,11 +3,10 @@
 import json
 import re
 
-from deployment_acceptance import AcceptanceError
+from deployment_acceptance import AcceptanceError, PROBE_SESSION, probe_request_id
 
 
 PREFIX = "[[codex-mailbox/deployment:v1]] "
-PROBE_SESSION = "b570197c7b724a8ea4d928154d756235"
 MAX_RESERVED_LENGTH = 512
 
 
@@ -52,20 +51,17 @@ def exchange(message, acceptance, revision, family, mailbox):
         raise AcceptanceError()
     cutover = request["cutover"]
 
-    def bound_exchange(challenge=None):
-        return acceptance.exchange(revision, family, challenge, cutover, echo=True)
-
-    if request["op"] == "ack":
-        result = bound_exchange(request["challenge"])
-    else:
-        bound_exchange()  # Authenticate the family, window and cutover before reading metadata.
+    def probe():
         recent = mailbox.list_tasks(PROBE_SESSION, 1)
-        lookup = mailbox.find_task(PROBE_SESSION, "phase6p-probe-" + cutover)
+        lookup = mailbox.find_task(PROBE_SESSION, probe_request_id(cutover))
         rows = recent["tasks"]
-        if (len(rows) > 1 or any(row["session_id"] != PROBE_SESSION for row in rows)
+        if (len(rows) != 1 or rows[0]["session_id"] != PROBE_SESSION
                 or lookup != {"found": False, "task": None}):
             raise AcceptanceError()
-        result = {**bound_exchange(), "checks": {
-            "session_id": PROBE_SESSION, "list_count": len(rows), "find_found": False,
-        }}
+
+    if request["op"] == "ack":
+        result = acceptance.exchange(revision, family, request["challenge"], cutover, echo=True)
+    else:
+        response = acceptance.exchange(revision, family, cutover=cutover, echo=True, probe=probe)
+        result = {**response, "checks": {"session_id": PROBE_SESSION, "list_count": 1, "find_found": False}}
     return json.dumps({"protocol": "codex-mailbox/deployment:v1", **result}, separators=(",", ":"), sort_keys=True)

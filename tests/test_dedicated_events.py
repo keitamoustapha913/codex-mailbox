@@ -544,7 +544,8 @@ class DeploymentToolWireTests(unittest.TestCase):
                        (PROBE_SESSION, "Fixture mailbox", "2026-01-01", "2026-01-01"))
         self.message_store.send_prompt(PROBE_SESSION, "synthetic sensitive-looking prompt", "synthetic-other-request")
         with self.state.transaction() as db:
-            db.execute("UPDATE cutover SET allow_echo=1 WHERE id=1")
+            from deployment_acceptance import ECHO_REQUIRED
+            db.execute("UPDATE cutover SET policy=? WHERE id=1", (ECHO_REQUIRED,))
 
     def echo_message(self, op="probe", **changes):
         from deployment_echo import PREFIX
@@ -603,8 +604,8 @@ class DeploymentToolWireTests(unittest.TestCase):
         from deployment_echo import PROBE_SESSION
         self.enable_fixture_echo()
         open_fixture_window(self.state, self.revision)
-        dedicated = self.call(self.token).json()["result"]["structuredContent"]
-        self.assertTrue(self.echo_call(self.echo_message("ack", challenge=dedicated["challenge"]), self.token)
+        self.assertTrue(self.call(self.token).json()["result"]["isError"])
+        self.assertTrue(self.echo_call(self.echo_message("ack", challenge="f" * 64), self.token)
                         .json()["result"]["isError"])
         self.message_store.send_prompt(PROBE_SESSION, "Synthetic collision", "phase6p-probe-" + self.cutover)
         self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
@@ -648,3 +649,156 @@ class DeploymentToolWireTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(sum(pool.map(acknowledge, range(8))), 1)
         self.assertEqual(Acceptance(self.state.path).decision(), "accepted")
+
+    def start_echo_guard(self):
+        from test_deployment_guard import FixtureMaintenance
+
+        self.enable_fixture_echo()
+        self.echo_now = 100
+        self.state.clock = lambda: self.echo_now
+        self.maintenance = FixtureMaintenance(self.root)
+        self.maintenance.quiet = True
+        self.assertEqual(self.reopen_guard().step(), "remote")
+
+    def reopen_guard(self):
+        from deployment_acceptance import Acceptance
+        from deployment_guard import Guard
+
+        state = Acceptance(self.state.path, clock=lambda: self.echo_now)
+        return Guard(state, self.maintenance, self.revision, wait_until=300,
+                     cutover_seconds=60, recovery_seconds=60, echo_required=True, cutover=self.cutover)
+
+    def test_guard_rejects_dedicated_route_without_consuming_echo_receipt(self):
+        self.start_echo_guard()
+        self.assertTrue(self.call(self.token).json()["result"]["isError"])
+        bad = {"cutover": self.cutover, "challenge": "a"*64}
+        self.assertTrue(self.call(self.token, bad).json()["result"]["isError"])
+        self.assertEqual(self.reopen_guard().step(), "remote")
+        receipt = self.echo_call(self.echo_message(), self.token).json()["result"]["structuredContent"]
+        challenge = json.loads(receipt["result"])["challenge"]
+        ack = self.echo_call(self.echo_message("ack", challenge=challenge), self.token).json()["result"]
+        self.assertTrue(json.loads(ack["structuredContent"]["result"])["acknowledged"])
+        self.echo_now += 901
+        self.assertEqual(self.reopen_guard().step(), "accepted")
+
+    def test_guard_rejects_persisted_dedicated_or_missing_receipt_and_rolls_back(self):
+        self.start_echo_guard()
+        with self.state.transaction() as db:
+            db.execute("""UPDATE cutover SET received=100, received_family=?,
+                          received_path='dedicated-v1', receipt_proof=?""", (self.family, "1"*64))
+        self.maintenance.add_row("newer")
+        self.assertEqual(self.reopen_guard().step(), "remote")
+        self.echo_now += 900
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+        import sqlite3
+        with sqlite3.connect(self.maintenance.records) as db:
+            self.assertEqual(db.execute("SELECT report FROM reports ORDER BY rowid").fetchall(),
+                             [("original",), ("newer",)])
+
+    def test_guard_rejects_corrupted_or_incomplete_echo_evidence(self):
+        cases = {
+            "missing": None, "malformed": '{"bad":',
+            "only_list": {"find_found": "remove"}, "only_find": {"list_count": "remove"},
+            "failed_find": {"find_found": True}, "failed_list": {"list_count": 0},
+            "other_cutover": {"cutover": "f"*32}, "other_revision": {"revision": "f"*40},
+            "other_family": {"family": "f"*32}, "different_session": {"session_id": "f"*32},
+            "stale_probe": {"observed": 99.0}, "late_probe": {"observed": 101.0},
+        }
+        self.start_echo_guard()
+        challenge = json.loads(self.echo_call(self.echo_message(), self.token)
+                               .json()["result"]["structuredContent"]["result"])["challenge"]
+        self.echo_call(self.echo_message("ack", challenge=challenge), self.token)
+        with self.state.transaction() as db:
+            original = db.execute("SELECT evidence FROM echo_probes WHERE family=?", (self.family,)).fetchone()[0]
+        for kind, change in cases.items():
+            with self.subTest(kind=kind):
+                with self.state.transaction() as db:
+                    if change is None:
+                        db.execute("DELETE FROM echo_probes WHERE family=?", (self.family,))
+                    else:
+                        value = json.loads(original)
+                        if isinstance(change, dict):
+                            for key, update in change.items():
+                                if update == "remove":
+                                    del value[key]
+                                else:
+                                    value[key] = update
+                            text = json.dumps(value, separators=(",", ":"), sort_keys=True)
+                        else:
+                            text = change
+                        db.execute("INSERT OR REPLACE INTO echo_probes VALUES (?,?)", (self.family, text))
+                self.assertEqual(self.reopen_guard().step(), "remote")
+        with self.state.transaction() as db:
+            db.execute("UPDATE cutover SET received_path=NULL")
+        self.echo_now += 900
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+
+    def test_failed_probe_saves_no_evidence_and_does_not_dispatch(self):
+        from deployment_echo import PROBE_SESSION, probe_request_id
+
+        self.start_echo_guard()
+        # A conflicting existing ID represents a failed expected-miss check.
+        self.message_store.send_prompt(PROBE_SESSION, "Synthetic collision", probe_request_id(self.cutover))
+        self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+        with self.state.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM echo_probes").fetchone()[0], 0)
+        self.assertEqual(self.reopen_guard().step(), "remote")
+        self.echo_now += 900
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+
+    def test_interrupted_receipt_transaction_can_be_retried_after_restart(self):
+        from contextlib import contextmanager
+
+        self.start_echo_guard()
+        challenge = json.loads(self.echo_call(self.echo_message(), self.token)
+                               .json()["result"]["structuredContent"]["result"])["challenge"]
+        original = self.state.transaction
+
+        @contextmanager
+        def interrupted():
+            with original() as db:
+                yield db
+                raise RuntimeError()
+
+        with patch.object(self.state, "transaction", interrupted), self.assertRaises(RuntimeError):
+            self.state.exchange(self.revision, self.family, challenge, self.cutover, echo=True)
+        self.assertEqual(self.reopen_guard().step(), "remote")
+        ack = self.echo_call(self.echo_message("ack", challenge=challenge), self.token).json()["result"]
+        self.assertTrue(json.loads(ack["structuredContent"]["result"])["acknowledged"])
+        self.assertEqual(self.reopen_guard().step(), "accepted")
+
+    def test_guard_does_not_infer_legacy_or_drifted_receipt_policy(self):
+        self.start_echo_guard()
+        challenge = json.loads(self.echo_call(self.echo_message(), self.token)
+                               .json()["result"]["structuredContent"]["result"])["challenge"]
+        ack = self.echo_call(self.echo_message("ack", challenge=challenge), self.token).json()["result"]
+        self.assertTrue(json.loads(ack["structuredContent"]["result"])["acknowledged"])
+        with self.state.transaction() as db:
+            db.execute("ALTER TABLE cutover DROP COLUMN policy")
+        self.assertEqual(self.reopen_guard().step(), "remote")
+        self.echo_now += 900
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+
+    def test_failed_fixed_list_saves_no_evidence(self):
+        self.start_echo_guard()
+        with self.message_store.connect() as db:
+            db.execute("DELETE FROM tasks")
+        self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+        with self.state.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM echo_probes").fetchone()[0], 0)
+        self.echo_now += 900
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")
+
+    def test_guard_rechecks_evidence_after_local_verification(self):
+        self.start_echo_guard()
+        challenge = json.loads(self.echo_call(self.echo_message(), self.token)
+                               .json()["result"]["structuredContent"]["result"])["challenge"]
+        ack = self.echo_call(self.echo_message("ack", challenge=challenge), self.token).json()["result"]
+        self.assertTrue(json.loads(ack["structuredContent"]["result"])["acknowledged"])
+
+        def local_verification():
+            with self.state.transaction() as db:
+                db.execute("DELETE FROM echo_probes")
+
+        self.maintenance.verify_target = local_verification
+        self.assertEqual(self.reopen_guard().step(), "rolled_back")

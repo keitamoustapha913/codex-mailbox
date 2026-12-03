@@ -4,6 +4,8 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import hmac
+import json
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +13,23 @@ import secrets
 import sqlite3
 import stat
 import time
+
+
+DEDICATED = "dedicated-v1"
+ECHO_REQUIRED = "echo-probes-v1"
+PROBE_SESSION = "b570197c7b724a8ea4d928154d756235"
+
+
+def probe_request_id(cutover):
+    return "phase6p-probe-" + cutover
+
+
+def _json(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def _timestamp(value):
+    return type(value) in (float, int) and -math.inf < value < math.inf
 
 
 class AcceptanceError(Exception):
@@ -79,11 +98,13 @@ class Acceptance:
                 family TEXT NOT NULL, challenge TEXT, opened REAL, deadline REAL, received REAL,
                 received_family TEXT, phase TEXT NOT NULL, phase_deadline REAL, wait_deadline REAL, boot TEXT, elapsed REAL,
                 recovery_running INTEGER NOT NULL DEFAULT 0, recovery_restarts INTEGER NOT NULL DEFAULT 0,
-                allow_echo INTEGER NOT NULL DEFAULT 0
+                policy TEXT NOT NULL CHECK(policy IN ('dedicated-v1','echo-probes-v1')),
+                received_path TEXT, receipt_proof TEXT
             )""")
-            db.execute("""INSERT INTO cutover (id, revision, cutover, family, phase, allow_echo)
+            db.execute("CREATE TABLE echo_probes (family TEXT PRIMARY KEY, evidence TEXT NOT NULL)")
+            db.execute("""INSERT INTO cutover (id, revision, cutover, family, phase, policy)
                           VALUES (1, ?, ?, ?, 'prepared', ?)""",
-                       (revision, cutover, ":".join(sorted(families)), int(allow_echo is True)))
+                       (revision, cutover, ":".join(sorted(families)), ECHO_REQUIRED if allow_echo is True else DEDICATED))
         fd = os.open(self.path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
@@ -102,8 +123,14 @@ class Acceptance:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
     def window_valid(self, row, now):
-        return (row["boot"] == self.boot() and row["opened"] <= now < row["deadline"]
+        return (all(_timestamp(row[key]) for key in ("opened", "deadline", "elapsed"))
+                and row["boot"] == self.boot() and row["deadline"] == row["opened"] + self.window_seconds
+                and row["opened"] <= now < row["deadline"]
                 and 0 <= self.elapsed() - row["elapsed"] < self.window_seconds)
+
+    @staticmethod
+    def policy(row):
+        return row["policy"] if "policy" in row.keys() else None
 
     def set_wait_deadline(self, revision, deadline):
         with self.transaction() as db:
@@ -115,43 +142,110 @@ class Acceptance:
             elif row["wait_deadline"] != deadline:
                 raise AcceptanceError()
 
-    def begin(self, revision):
+    def begin(self, revision, *, policy=DEDICATED):
         with self.transaction() as db:
             row = self.row(db)
             now = self.clock()
-            if (row["revision"] != revision or row["phase"] != "local_checks"
+            if (self.policy(row) != policy or row["revision"] != revision or row["phase"] != "local_checks"
                     or row["phase_deadline"] is None or now >= row["phase_deadline"]):
                 raise AcceptanceError()
             db.execute("""UPDATE cutover SET phase='remote', challenge=?, opened=?, deadline=?, boot=?, elapsed=? WHERE id=1""",
                        (secrets.token_hex(32), now, now + self.window_seconds, self.boot(), self.elapsed()))
 
-    def exchange(self, revision, family, challenge=None, cutover=None, *, echo=False):
+    @staticmethod
+    def _sign(row, *fields):
+        secret = row["challenge"]
+        if not isinstance(secret, str) or not re.fullmatch(r"[a-f0-9]{64}", secret):
+            raise AcceptanceError()
+        return hmac.new(bytes.fromhex(secret), _json(fields).encode(), hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _evidence(row, family, now):
+        return {
+            "revision": row["revision"], "cutover": row["cutover"], "family": family,
+            "opened": row["opened"], "deadline": row["deadline"], "observed": now,
+            "session_id": PROBE_SESSION, "list_limit": 1, "list_count": 1,
+            "request_id": probe_request_id(row["cutover"]), "find_found": False,
+        }
+
+    def _probe_evidence(self, db, row, family, until):
+        match = db.execute("SELECT evidence FROM echo_probes WHERE family=?", (family,)).fetchone()
+        if match is None or len(match[0]) > 1024:
+            raise AcceptanceError()
+        try:
+            proof = json.loads(match[0])
+            observed = proof["observed"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise AcceptanceError() from None
+        if (not _timestamp(observed) or not row["opened"] <= observed <= until
+                or match[0] != _json(self._evidence(row, family, observed))):
+            raise AcceptanceError()
+        return match[0]
+
+    def _challenge(self, row, family, policy, evidence):
+        return self._sign(row, "challenge", policy, row["revision"], row["cutover"],
+                          row["opened"], row["deadline"], family, evidence)
+
+    def receipt_valid(self, db, row, policy):
+        if (policy not in (DEDICATED, ECHO_REQUIRED) or self.policy(row) != policy
+                or not {"receipt_proof", "received_path"}.issubset(row.keys()) or row["received_path"] != policy
+                or not isinstance(row["receipt_proof"], str)):
+            return False
+        received, family = row["received"], row["received_family"]
+        if (not all(_timestamp(row[key]) for key in ("opened", "deadline", "received"))
+                or row["boot"] != self.boot() or row["deadline"] != row["opened"] + self.window_seconds
+                or not row["opened"] <= received < row["deadline"] or received > self.clock()
+                or family not in row["family"].split(":")):
+            return False
+        try:
+            evidence = self._probe_evidence(db, row, family, received) if policy == ECHO_REQUIRED else None
+            expected = self._challenge(row, family, policy, evidence)
+            proof = self._sign(row, "receipt", expected, received)
+        except (AcceptanceError, sqlite3.Error):
+            return False
+        return hmac.compare_digest(row["receipt_proof"].encode(), proof.encode())
+
+    def exchange(self, revision, family, challenge=None, cutover=None, *, echo=False, probe=None):
+        policy = ECHO_REQUIRED if echo else DEDICATED
         with self.transaction() as db:
             row = self.row(db)
-            now = self.clock()
-            if (row["revision"] != revision or family not in row["family"].split(":") or row["phase"] != "remote"
-                    or row["received"] is not None or not self.window_valid(row, now)):
+            now = float(self.clock())
+            if (self.policy(row) != policy or row["revision"] != revision or family not in row["family"].split(":")
+                    or row["phase"] != "remote" or row["received"] is not None or not self.window_valid(row, now)
+                    or ((echo or challenge is not None) and cutover != row["cutover"])):
                 raise AcceptanceError()
             response = {"revision": row["revision"], "cutover": row["cutover"], "deadline_unix": row["deadline"]}
-            if echo and ("allow_echo" not in row.keys() or not row["allow_echo"] or cutover != row["cutover"]):
-                raise AcceptanceError()
-            # Separate the echo proof from ordinary discovery so echo ACK
-            # can only use a challenge delivered after the fixed tool probes.
-            context = ("echo-v1:" if echo else "") + family
-            expected = hmac.new(bytes.fromhex(row["challenge"]), context.encode("ascii"), hashlib.sha256).hexdigest()
+            evidence = None
+            if echo:
+                if challenge is None:
+                    if probe is None:
+                        raise AcceptanceError()
+                    probe()
+                    now = float(self.clock())
+                    if not self.window_valid(row, now):
+                        raise AcceptanceError()
+                    evidence = _json(self._evidence(row, family, now))
+                    db.execute("INSERT OR REPLACE INTO echo_probes VALUES (?,?)", (family, evidence))
+                else:
+                    evidence = self._probe_evidence(db, row, family, now)
+            expected = self._challenge(row, family, policy, evidence)
             if challenge is None and (cutover is None or echo):
                 return {**response, "challenge": expected}
-            if (cutover != row["cutover"] or not isinstance(challenge, str)
-                    or not re.fullmatch(r"[a-f0-9]{64}", challenge)
+            if (not isinstance(challenge, str) or not re.fullmatch(r"[a-f0-9]{64}", challenge)
                     or not hmac.compare_digest(challenge, expected)):
                 raise AcceptanceError()
-            db.execute("UPDATE cutover SET received=?, received_family=?, challenge=NULL WHERE id=1", (now, family))
+            received = float(self.clock())
+            if received < now or not self.window_valid(row, received):
+                raise AcceptanceError()
+            proof = self._sign(row, "receipt", expected, received)
+            db.execute("""UPDATE cutover SET received=?, received_family=?, received_path=?, receipt_proof=?
+                          WHERE id=1""", (received, family, policy, proof))
             return {**response, "acknowledged": True}
 
     def decision(self):
         with self.transaction() as db:
             row = self.row(db)
-            if row["received"] is not None and row["opened"] <= row["received"] < row["deadline"]:
+            if self.receipt_valid(db, row, self.policy(row)):
                 return "accepted"
             if row["deadline"] is not None and not self.window_valid(row, self.clock()):
                 return "expired"
