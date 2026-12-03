@@ -106,7 +106,7 @@ def prepare(args):
     require(bool(uv), "offline_uv_unavailable")
     plan = {"uv": str(Path(uv).resolve()), "root": str(args.root.resolve()), "base": args.base, "target": args.target, "branch": "main",
             "task": args.task, "session": args.session, "cutover": secrets.token_hex(16),
-            "expires": time.time() + args.wait_seconds}
+            "expires": time.time() + args.wait_seconds, "allow_echo": args.allow_echo_acceptance}
     host = HostMaintenance(Path(plan["root"]), directory, plan)
     plan["desktop"] = desktop(host.run)
     plan["caller_group"] = cgroup(os.getpid())
@@ -147,7 +147,8 @@ def register(host, state):
     require(host.families() == host.plan["families"], "registration_grant_drift")
     unit = unit_name(host.plan)
     require(unit_status(host.run, unit).get("LoadState") == "not-found", "unit_exists")
-    state.create(host.plan["target"], host.plan["cutover"], host.plan["families"])
+    state.create(host.plan["target"], host.plan["cutover"], host.plan["families"],
+                 allow_echo=host.plan.get("allow_echo") is True)
     host.run(*guard_command(host), timeout=55)
     limit = time.monotonic() + 10
     while True:
@@ -170,6 +171,8 @@ def main():
     for name in ("base", "target", "task", "session"):
         p.add_argument("--" + name, required=True)
     p.add_argument("--wait-seconds", type=int, default=600)
+    p.add_argument("--allow-echo-acceptance", action="store_true",
+                   help="Allow fixed authenticated task probes through echo and defer direct catalog verification, only after owner approval.")
     for name in ("register", "ready", "status", "cancel", "run", "launch", "cleanup"):
         p = sub.add_parser(name)
         p.add_argument("directory", type=Path)

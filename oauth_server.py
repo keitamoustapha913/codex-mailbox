@@ -50,6 +50,7 @@ from mailbox_oauth import (
 from mailbox_store import STATE_DIRECTORY as MESSAGE_STATE_DIRECTORY, Mailbox, mailbox_database
 from mailbox_session_metadata import ADAPTER_STATE_DIRECTORY, read_bindings
 from deployment_acceptance import Acceptance
+from deployment_echo import reserved_echo
 from mailbox_tools import DEPLOYMENT_TOOL, register_tools
 from notification_store import NotificationStore
 from notification_webhook import Webhook
@@ -287,8 +288,12 @@ class MailboxHTTPPolicy:
 
         family = None
         params = document.get("params") if isinstance(document, dict) else None
+        arguments = params.get("arguments") if isinstance(params, dict) else None
+        name = params.get("name") if isinstance(params, dict) else None
+        echo_acceptance = (name == "echo" and isinstance(arguments, dict)
+                           and reserved_echo(arguments.get("message")))
         if (self.mcp_path == "/mcp" and method == "tools/call" and SCOPE in granted
-                and isinstance(params, dict) and params.get("name") == DEPLOYMENT_TOOL):
+                and (name == DEPLOYMENT_TOOL or echo_acceptance)):
             try:
                 row = self.provider.lookup(token, "access")
                 if row is not None and row["resource"] == self.provider.resource and SCOPE in row["scopes"].split():

@@ -530,3 +530,121 @@ class DeploymentToolWireTests(unittest.TestCase):
         open_fixture_window(self.state, self.revision)
         response = self.rpc("/mcp", "tools/call", {"name": "send_prompt", "arguments": {}}, token=self.token)
         self.assertIn("paused during deployment verification", response.json()["result"]["content"][0]["text"])
+
+    def echo_call(self, message, token=None, *, path="/mcp", modern=True):
+        return self.rpc(path, "tools/call", {"name": "echo", "arguments": {"message": message}},
+                        token=token, modern=modern)
+
+    def enable_fixture_echo(self):
+        from deployment_echo import PROBE_SESSION
+        # The session ID is fixed by the protocol, not chosen by the caller.
+        self.message_store = Mailbox(self.root / "messages.db")
+        with self.message_store.connect() as db:
+            db.execute("INSERT INTO sessions (session_id,name,created_at,updated_at) VALUES (?,?,?,?)",
+                       (PROBE_SESSION, "Fixture mailbox", "2026-01-01", "2026-01-01"))
+        self.message_store.send_prompt(PROBE_SESSION, "synthetic sensitive-looking prompt", "synthetic-other-request")
+        with self.state.transaction() as db:
+            db.execute("UPDATE cutover SET allow_echo=1 WHERE id=1")
+
+    def echo_message(self, op="probe", **changes):
+        from deployment_echo import PREFIX
+        args = {"op": op, "revision": self.revision, "cutover": self.cutover, **changes}
+        return PREFIX + json.dumps(args, separators=(",", ":"))
+
+    def test_exact_original_descriptors_and_stale_catalog_echo_roundtrip(self):
+        self.enable_fixture_echo()
+        open_fixture_window(self.state, self.revision)
+        provider_catalog = self.rpc("/mcp", "tools/list", token=self.token).json()["result"]["tools"]
+        cache = provider_catalog[:6]
+        expected = "7e9f2eb42164c71266603731ba2770ada4be938af4d53a9ae55bb2023434e780"
+        self.assertEqual([x["name"] for x in cache],
+                         ["ping", "echo", "list_sessions", "send_prompt", "get_status", "get_report"])
+        self.assertEqual(hashlib.sha256(json.dumps(cache, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                         expected)
+        for modern in (False, True):
+            outcome = self.echo_call(self.echo_message(), self.token, modern=modern)
+            self.assertEqual(outcome.headers["cache-control"], "no-store")
+            result = outcome.json()["result"]
+            self.assertEqual(set(result["structuredContent"]), {"result"})
+            value = json.loads(result["structuredContent"]["result"])
+            self.assertEqual(value["checks"]["list_count"], 1)
+            self.assertFalse(value["checks"]["find_found"])
+            self.assertNotIn("synthetic", result["structuredContent"]["result"])
+            self.assertEqual(self.state.decision(), "waiting")
+        confirmed = self.echo_call(self.echo_message("ack", challenge=value["challenge"]), self.token).json()["result"]
+        self.assertTrue(json.loads(confirmed["structuredContent"]["result"])["acknowledged"])
+        self.assertNotIn("challenge", confirmed["structuredContent"]["result"])
+        self.assertEqual(self.state.decision(), "accepted")
+        self.assertTrue(self.echo_call(self.echo_message("ack", challenge=value["challenge"]), self.token)
+                        .json()["result"]["isError"])
+        with self.message_store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notification_events").fetchone()[0], 0)
+
+    def test_echo_opt_in_scope_errors_and_lookalikes(self):
+        from deployment_echo import PREFIX
+        open_fixture_window(self.state, self.revision)
+        self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+        self.enable_fixture_echo()
+        self.assertEqual(self.echo_call(self.echo_message()).status_code, 401)
+        self.assertEqual(self.echo_call(self.echo_message(), self.wrong_scope).status_code, 403)
+        self.assertEqual(self.echo_call(self.echo_message(), self.event_token).status_code, 401)
+        self.assertIn("error", self.echo_call(self.echo_message(), self.event_token, path=EVENTS_PATH).json())
+        for data in (PREFIX + "x" * 520, self.echo_message(session_id="f"*32), self.echo_message(cutover="f"*32),
+                     self.echo_message(revision="f"*40), PREFIX + '{"op":"probe","op":"ack"}', PREFIX + "[]"):
+            self.assertTrue(self.echo_call(data, self.token).json()["result"]["isError"])
+        for message in ("a normal echo", " " + self.echo_message(), PREFIX.replace(":v1", ":v2") + "{}",
+                        PREFIX.rstrip(), "text " + PREFIX):
+            x = self.echo_call(message, self.token).json()["result"]["structuredContent"]["result"]
+            self.assertEqual(x, "Message received locally: " + message)
+        self.assertTrue(self.echo_call(self.echo_message(), self.other).json()["result"]["isError"])
+
+    def test_echo_ack_requires_echo_probe_and_rejects_failed_fixed_lookup(self):
+        from deployment_echo import PROBE_SESSION
+        self.enable_fixture_echo()
+        open_fixture_window(self.state, self.revision)
+        dedicated = self.call(self.token).json()["result"]["structuredContent"]
+        self.assertTrue(self.echo_call(self.echo_message("ack", challenge=dedicated["challenge"]), self.token)
+                        .json()["result"]["isError"])
+        self.message_store.send_prompt(PROBE_SESSION, "Synthetic collision", "phase6p-probe-" + self.cutover)
+        self.assertTrue(self.echo_call(self.echo_message(), self.token).json()["result"]["isError"])
+        self.assertEqual(self.state.decision(), "waiting")
+
+    def test_echo_challenge_is_not_valid_for_the_other_eligible_grant_or_after_deadline(self):
+        self.enable_fixture_echo()
+        self.state.clock = lambda: self.echo_now
+        self.echo_now = 100
+        open_fixture_window(self.state, self.revision)
+        oauth = MailboxOAuth(self.root / "oauth.db", ORIGIN + "/mcp", metadata)
+        other_family = uuid4().hex
+        now = int(time.time())
+        with oauth.connect() as db:
+            other = oauth.issue(db, [SCOPE], other_family, now, now + 900).access_token
+        with self.state.transaction() as db:
+            db.execute("UPDATE cutover SET family=family || ':' || ? WHERE id=1", (other_family,))
+        proof = self.echo_call(self.echo_message(), self.token).json()["result"]["structuredContent"]
+        challenge = json.loads(proof["result"])["challenge"]
+        self.assertTrue(self.echo_call(self.echo_message("ack", challenge=challenge), other).json()["result"]["isError"])
+        self.echo_now += 900
+        self.assertTrue(self.echo_call(self.echo_message("ack", challenge=challenge), self.token)
+                        .json()["result"]["isError"])
+        self.assertEqual(self.state.decision(), "expired")
+
+    def test_echo_concurrent_ack_creates_one_receipt_reopened_from_disk(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from deployment_acceptance import Acceptance
+
+        self.enable_fixture_echo()
+        open_fixture_window(self.state, self.revision)
+        proof = self.echo_call(self.echo_message(), self.token).json()["result"]["structuredContent"]
+        challenge = json.loads(proof["result"])["challenge"]
+        self.assertTrue(self.call(self.token, {"cutover": self.cutover, "challenge": challenge})
+                        .json()["result"]["isError"])
+
+        def acknowledge(_):
+            result = self.echo_call(self.echo_message("ack", challenge=challenge), self.token).json()["result"]
+            return not result.get("isError", False)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(acknowledge, range(8))), 1)
+        self.assertEqual(Acceptance(self.state.path).decision(), "accepted")

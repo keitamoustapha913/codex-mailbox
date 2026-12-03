@@ -10,6 +10,7 @@ from mcp.server.lowlevel import Server
 from starlette.concurrency import run_in_threadpool
 
 from deployment_acceptance import AcceptanceError
+from deployment_echo import exchange as deployment_echo, reserved_echo
 from mailbox_store import (
     DEFAULT_TASK_LIMIT, MAX_REQUEST_ID_BYTES, MAX_TASK_LIMIT, Mailbox, MailboxError, RequestIdConflict,
 )
@@ -193,7 +194,17 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
                 result: Any = ping()
                 wrap = True
             elif params.name == "echo":
-                result = echo(args["message"])
+                message = args["message"]
+                if acceptance is not None and reserved_echo(message):
+                    if set(args) != {"message"}:
+                        raise ToolFailure("Deployment acceptance unavailable or invalid.")
+                    try:
+                        result = await run_in_threadpool(
+                            deployment_echo, message, acceptance, revision, family() if family else None, mailbox)
+                    except (AcceptanceError, MailboxError, OSError, sqlite3.Error):
+                        raise ToolFailure("Deployment acceptance unavailable or invalid.") from None
+                else:
+                    result = echo(message)
                 wrap = True
             elif params.name == "list_sessions":
                 result = await mailbox_call(registered_sessions)

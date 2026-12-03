@@ -63,7 +63,7 @@ class Acceptance:
         finally:
             conn.close()
 
-    def create(self, revision, cutover, family):
+    def create(self, revision, cutover, family, *, allow_echo=False):
         families = (family,) if isinstance(family, str) else tuple(family)
         if not (re.fullmatch(r"[a-f0-9]{40}", revision)
                 and re.fullmatch(r"[a-f0-9]{32}", cutover)
@@ -78,10 +78,12 @@ class Acceptance:
                 id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, cutover TEXT NOT NULL,
                 family TEXT NOT NULL, challenge TEXT, opened REAL, deadline REAL, received REAL,
                 received_family TEXT, phase TEXT NOT NULL, phase_deadline REAL, wait_deadline REAL, boot TEXT, elapsed REAL,
-                recovery_running INTEGER NOT NULL DEFAULT 0, recovery_restarts INTEGER NOT NULL DEFAULT 0
+                recovery_running INTEGER NOT NULL DEFAULT 0, recovery_restarts INTEGER NOT NULL DEFAULT 0,
+                allow_echo INTEGER NOT NULL DEFAULT 0
             )""")
-            db.execute("INSERT INTO cutover (id, revision, cutover, family, phase) VALUES (1, ?, ?, ?, 'prepared')",
-                       (revision, cutover, ":".join(sorted(families))))
+            db.execute("""INSERT INTO cutover (id, revision, cutover, family, phase, allow_echo)
+                          VALUES (1, ?, ?, ?, 'prepared', ?)""",
+                       (revision, cutover, ":".join(sorted(families)), int(allow_echo is True)))
         fd = os.open(self.path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
@@ -123,7 +125,7 @@ class Acceptance:
             db.execute("""UPDATE cutover SET phase='remote', challenge=?, opened=?, deadline=?, boot=?, elapsed=? WHERE id=1""",
                        (secrets.token_hex(32), now, now + self.window_seconds, self.boot(), self.elapsed()))
 
-    def exchange(self, revision, family, challenge=None, cutover=None):
+    def exchange(self, revision, family, challenge=None, cutover=None, *, echo=False):
         with self.transaction() as db:
             row = self.row(db)
             now = self.clock()
@@ -131,10 +133,13 @@ class Acceptance:
                     or row["received"] is not None or not self.window_valid(row, now)):
                 raise AcceptanceError()
             response = {"revision": row["revision"], "cutover": row["cutover"], "deadline_unix": row["deadline"]}
-            # Each eligible family gets a different challenge even though
-            # only one receipt may be written for the cutover.
-            expected = hmac.new(bytes.fromhex(row["challenge"]), family.encode("ascii"), hashlib.sha256).hexdigest()
-            if challenge is None and cutover is None:
+            if echo and ("allow_echo" not in row.keys() or not row["allow_echo"] or cutover != row["cutover"]):
+                raise AcceptanceError()
+            # Separate the echo proof from ordinary discovery so echo ACK
+            # can only use a challenge delivered after the fixed tool probes.
+            context = ("echo-v1:" if echo else "") + family
+            expected = hmac.new(bytes.fromhex(row["challenge"]), context.encode("ascii"), hashlib.sha256).hexdigest()
+            if challenge is None and (cutover is None or echo):
                 return {**response, "challenge": expected}
             if (cutover != row["cutover"] or not isinstance(challenge, str)
                     or not re.fullmatch(r"[a-f0-9]{64}", challenge)
