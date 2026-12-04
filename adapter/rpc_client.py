@@ -18,7 +18,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 
 
 SUPPORTED_VERSION = "0.172.0"  # Standalone CLI used for local daemon management.
-SUPPORTED_APP_SERVER_VERSIONS = (SUPPORTED_VERSION, "0.173.0")
+SUPPORTED_APP_SERVER_VERSIONS = (SUPPORTED_VERSION, "0.173.0", "0.174.0")
 EVENT_METHODS = {
     "thread/queue/changed",
     "thread/status/changed",
@@ -60,7 +60,7 @@ class UnsupportedAppServerVersion(ConnectionError):
     """The handshake did not identify an explicitly supported daemon."""
 
     def __init__(self, version):
-        supported = " or ".join(SUPPORTED_APP_SERVER_VERSIONS)
+        supported = ", ".join(SUPPORTED_APP_SERVER_VERSIONS[:-1]) + " or " + SUPPORTED_APP_SERVER_VERSIONS[-1]
         detail = (f"Codex App Server version {version} is unsupported."
                   if version is not None else "Codex App Server did not report a recognized version.")
         super().__init__(f"{detail} Expected {supported}.")
