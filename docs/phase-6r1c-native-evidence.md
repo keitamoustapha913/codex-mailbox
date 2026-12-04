@@ -1,11 +1,12 @@
 # Runtime evidence diagnostics
 
 This release adds a bounded evidence workflow. **It cannot approve native
-dispatch remotely.** The current harness can exercise actual native
-acceptance of a queue input, but positive terminal-response correlation and
-lost-acknowledgement recovery remain inconclusive without a suitable offline
-model fixture. The existing independent `approve-runtime` path remains
-available for exact runtimes with sufficient owner-reviewed evidence.
+dispatch remotely.** The sandbox uses a deterministic Responses protocol
+fixture to exercise real App Server queue acceptance, completed report
+correlation, interruption, and one controlled lost-acknowledgement case.
+Other recovery and write semantics still require evidence. The existing
+independent `approve-runtime` path remains available for exact runtimes
+with sufficient owner-reviewed evidence.
 
 ## Tools and local control
 
@@ -71,21 +72,67 @@ effective capabilities and external routes/interfaces. Only fixed harness
 and interpreter dependencies are bound in, with private temporary HOME,
 history and socket. App Server output is discarded. Systemd bounds wall
 time, memory, processes and file descriptors, and the inner runner tightens
-file size after staging the read-only executable. The fixture's model
-provider points at an unreachable sandbox loopback endpoint. No real model
-API, externally operated stub or account credentials are used.
-If any required isolation step fails, the fixture cannot proceed.
+file size after staging the read-only executable. Before Bubblewrap starts, an unprivileged user/network namespace brings
+up its own loopback interface. The fixture verifies isolation and rehashes
+the sealed executable before running App Server, then starts the responder
+on a sandbox-selected IPv4 loopback port. Its temporary custom
+`model_provider` uses `wire_api="responses"` and disables WebSockets and
+network retries. The responder accepts only bounded fixture requests,
+rejects authentication headers and emits deterministic Responses SSE.
+There are no real model API calls, account credentials or callbacks.
+If isolation verification fails, the candidate cannot proceed.
 
-The actual native queue write checks use synthetic text and threads only.
-They measure the unknown-thread rejection and exact positive queue ACK,
-then attempt reconnect correlation for that input and another input whose
-ACK the client did not read. A missing original assignment is reported as
-`not_observed`, never retried or treated as evidence of rejection. The
-current fixture has no positive terminal or interruption proof. Schema and
-synthetic dispatcher tests cannot fill that gap. Option B would require
-further actual native contract evidence and its own separately authorized
-local delegation policy. This staged implementation offers no way to
-activate delegated approval.
+The test holds a synthetic turn at an actual provider-request barrier so
+two other inputs remain in the native queue. One gets an exact ACK.
+For the other, an independently connected observer sees the original
+submission in the queue while the submitting client is deliberately
+not reading its ACK. The original submitter disconnects. After release,
+a new connection resumes the exact synthetic thread and follows bounded
+cursor chains for native turns and items. Each input must occur once as
+the original user item in a distinct completed turn with a unique
+`agentMessage` final and exact fixture text. A synthetic dynamic tool
+returns identical text to check it remains a separate typed item.
+The fixture also holds a provider request while interrupting an exact
+turn and checks the native terminal status before releasing it.
+
+The late duplicate test deliberately reuses a completed input's client
+message ID while another synthetic turn is held. When App Server returns
+a new queue identity, the fixture verifies that entry without releasing
+the turn or executing the duplicate. The installed 0.172.0, 0.173.0 and
+0.174.0 builds all enqueue a fresh entry in this case. Mailbox recovery
+must reconcile the original journal and must never retry an uncertain
+submission based on the client ID alone.
+
+The existing three diagnostic tool descriptors and schemas are unchanged.
+`user_item` and `completed` can now reflect a fixture input correlated to
+its exact native final. The legacy limitation value
+`positive_terminal_and_lost_ack_contract_unproven` still describes the
+full write/recovery contract. It does not erase the positive covered
+cases. Detailed fixture findings are separate from the remote summary.
+The responder source is included in the sealed harness digest.
+
+**Eligibility stays fail-closed.** These cases do not establish outcomes
+when App Server itself dies while committing queue or history state, when
+the client disconnects before the server observes the write, during
+mid-stream provider failure, or across runtime replacement. Replay
+protection on the mailbox side is covered by separate regression tests,
+along with its synthetic ambiguous-assignment cases. Do not infer native
+behavior from those tests. A future delegated policy would need positive
+evidence for the exact trusted binary and live incarnation, an approved
+schema/contract comparison, complete native failure-and-recovery coverage
+for the supported writes, sealed and current harness evidence, and no
+unexplained drift or inconclusive result. This release reports
+`write_eligible: false` for all jobs. It has no Option B endpoints or
+delegation policy to activate. An intended ChatGPT confirmation would not
+prove independently authenticated personal consent.
+
+The installed package metadata is useful for inventory, but the inspected
+layout does not carry an independently verified release digest. A local
+name, location, ownership or version string cannot authorize future bytes.
+Local evidence opt-in continues to select the exact owner-reviewed image
+and existing grant family. An unknown binary that arrives while the
+owner is away can be observed remotely, but a new evidence job still
+needs local authorization of those bytes.
 
 ## Bootstrap
 

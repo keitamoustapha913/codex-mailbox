@@ -58,10 +58,13 @@ def sealed_binary(source, fingerprint, *, expected_identity=None):
 def run_fixture(fd, version, fingerprint):
     """No production directory, environment, socket or callback is mapped."""
     fixture = Path(__file__).with_name("qualification_fixture.py").resolve()
+    responder = fixture.with_name("qualification_responder.py")
     dependencies = Path(websockets.__file__).resolve().parent
     namespaces = {key: os.readlink(f"/proc/self/ns/{key}") for key in ("mnt", "pid", "net", "user", "ipc")}
     command = [
-        "/usr/bin/bwrap", "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net",
+        "/usr/bin/unshare", "--user", "--map-root-user", "--net", "/bin/sh", "-ec",
+        '/usr/sbin/ip link set lo up; exec "$@"', "qualification-network",
+        "/usr/bin/bwrap", "--unshare-user", "--unshare-ipc", "--unshare-pid",
         "--unshare-uts", "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv",
         "--ro-bind", "/usr/bin/python3.10", "/usr/bin/python3.10",
         "--ro-bind", "/usr/lib/python3.10", "/usr/lib/python3.10",
@@ -70,6 +73,7 @@ def run_fixture(fd, version, fingerprint):
         "/lib64/ld-linux-x86-64.so.2",
         "--perms", "0500", "--ro-bind-data", str(fd), "/probe/codex",
         "--ro-bind", str(fixture), "/probe/fixture.py",
+        "--ro-bind", str(responder), "/probe/qualification_responder.py",
         "--ro-bind", str(dependencies), "/probe/dependencies/websockets",
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/work", "--tmpfs", "/tmp",
         "--setenv", "HOME", "/work/home", "--setenv", "CODEX_HOME", "/work/home",

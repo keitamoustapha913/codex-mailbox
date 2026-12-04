@@ -303,7 +303,7 @@ def evidence_summary(row, result=None):
         "contract": CONTRACT,
         "harness_sha256": digest({
             name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-            for name in ("qualification_fixture.py", "qualification_sandbox.py")
+            for name in ("qualification_fixture.py", "qualification_responder.py", "qualification_sandbox.py")
         }),
         "identity": dict(zip(IDENTITY, (row["version"], row["fingerprint"], row["incarnation"]))),
         "sandbox_verified": bool(result and result["sandbox_verified"]),
