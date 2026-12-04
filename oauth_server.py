@@ -53,7 +53,7 @@ from mailbox_session_metadata import ADAPTER_STATE_DIRECTORY, read_bindings
 from deployment_acceptance import Acceptance, AcceptanceError
 from deployment_observations import MARKER, release_registry, runtime as deployment_runtime
 from deployment_echo import reserved_echo
-from mailbox_tools import DEPLOYMENT_TOOL, register_tools
+from mailbox_tools import DEPLOYMENT_TOOL, RUNTIME_EVIDENCE_NAMES, register_tools
 from notification_store import NotificationStore, RUNTIME_EVENT
 from runtime_notifications import RuntimeAlerts
 from notification_webhook import Webhook
@@ -297,7 +297,8 @@ class MailboxHTTPPolicy:
         echo_acceptance = reserved_echo(message) or (isinstance(message, str)
                           and len(message) == len(MARKER) + 32 and message.startswith(MARKER))
         if (self.mcp_path == "/mcp" and method == "tools/call" and SCOPE in granted
-                and (name in {DEPLOYMENT_TOOL, "ping", "list_sessions"} or echo_acceptance)):
+                and isinstance(name, str)
+                and (name in {DEPLOYMENT_TOOL, "ping", "list_sessions"} or name in RUNTIME_EVIDENCE_NAMES or echo_acceptance)):
             try:
                 row = self.provider.lookup(token, "access")
                 if row is not None and row["resource"] == self.provider.resource and SCOPE in row["scopes"].split():
@@ -317,7 +318,7 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
               *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
               notification_store: NotificationStore | None = None, events_rpc: EventsRPC | None = None,
               profile: str = "legacy", acceptance: Acceptance | None = None, revision: str | None = None,
-              runtime=None, events_catalog=None, event_definitions=None):
+              runtime=None, events_catalog=None, event_definitions=None, evidence_root=None):
     origin = https_origin(origin)
     if profile not in {"legacy", "tools", "events"}:
         raise ValueError("Unknown mailbox profile")
@@ -370,7 +371,7 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
         register_tools(mcp, mailbox, SCOPE, adapter_db,
                        acceptance=acceptance if profile == "tools" else None,
                        revision=revision, family=current_tools_family.get, runtime=runtime,
-                       events_catalog=events_catalog, event_definitions=event_definitions)
+                       events_catalog=events_catalog, event_definitions=event_definitions, evidence_root=evidence_root)
     webhook = Webhook({"connectors.api.openai.com"})
     eligible_sessions = lambda _principal: _eligible_linked_sessions(mailbox, adapter_db)
 
@@ -648,7 +649,7 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
 def build_production_app(origin: str, database: Path, metadata_loader: MetadataLoader = load_chatgpt_metadata,
                          *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
                          acceptance: Acceptance | None = None, revision: str | None = None,
-                         runtime=None, dispatcher_pulse=None, registry_reporter=None):
+                         runtime=None, dispatcher_pulse=None, registry_reporter=None, evidence_root=None):
     """Route two exact resources and issuers on one listener, with one dispatcher."""
     if mailbox_db is None:
         mailbox_db = database.with_name("messages.db")
@@ -679,7 +680,8 @@ def build_production_app(origin: str, database: Path, metadata_loader: MetadataL
 
     tools, _ = build_app(origin, database, metadata_loader, mailbox_db=mailbox_db,
                          adapter_db=adapter_db, profile="tools", acceptance=acceptance, revision=revision,
-                         runtime=runtime, events_catalog=events_catalog, event_definitions=event_definitions)
+                         runtime=runtime, events_catalog=events_catalog, event_definitions=event_definitions,
+                         evidence_root=evidence_root)
     events_database = database.with_name(EVENTS_DATABASE)
     try:
         tools.state.notification_store.retire_legacy_subscriptions(EVENTS_PRINCIPAL_PREFIX)
@@ -806,6 +808,7 @@ def main() -> None:
                 adapter_db=args.adapter_state_dir / "adapter.db",
                 acceptance=Acceptance(database.with_name(Acceptance.filename)), revision=revision,
                 runtime=runtime, dispatcher_pulse=dispatcher_pulse, registry_reporter=registry_reporter,
+                evidence_root=Path(__file__).resolve().parent,
             )
         else:
             messages_db = mailbox_database(args.mailbox_state_dir)

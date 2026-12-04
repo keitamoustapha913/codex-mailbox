@@ -1,5 +1,6 @@
 """The mailbox's MCP tool catalog, implemented on the MCP 2 low-level API."""
 
+import asyncio
 import json
 import sqlite3
 from pathlib import Path
@@ -116,6 +117,50 @@ DEPLOYMENT_DESCRIPTOR = _tool(
 )
 
 
+
+def _object(properties, required=()):
+    return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
+
+
+_RUNTIME_VERSION = {"type": "string", "pattern": r"^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$"}
+_RUNTIME_DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+_RUNTIME_IDENTITY = {"version": _RUNTIME_VERSION, "sha256": _RUNTIME_DIGEST, "incarnation_sha256": _RUNTIME_DIGEST}
+_RUNTIME_STATUS = {"enum": ["qualified", "read_only", "unqualified", "protocol_incompatible",
+                            "identity_unavailable", "connection_unavailable"]}
+_JOB_FIELDS = {"job_id": SESSION_FIELD, "state": {"enum": ["requested", "running", "inconclusive", "interrupted"]},
+               "write_eligible": {"const": False}, "evidence_sha256": _RUNTIME_DIGEST,
+               "evidence": _object({
+                   "contract": {"const": "mailbox-native-evidence-v1"}, "harness_sha256": _RUNTIME_DIGEST,
+                   "job_id": SESSION_FIELD, "observed_unix": {"type": "number"},
+                   "expires_unix": {"type": "number"}, "policy_revision_sha256": _RUNTIME_DIGEST,
+                   "identity": _object(_RUNTIME_IDENTITY, _RUNTIME_IDENTITY), "sandbox_verified": {"type": "boolean"},
+                   "actual_native": _object({
+                       "handshake": {"type": "boolean"}, "unknown_thread_rejected": {"type": "boolean"},
+                       "bound_thread_read": {"type": "boolean"}, "actual_queue_ack": {"type": "boolean"},
+                       "reconnect_correlation": {"enum": ["queue", "user_item", "not_observed"]},
+                       "history_read": {"type": "boolean"},
+                       "discarded_ack_correlation": {"enum": ["queue", "user_item", "not_observed"]},
+                       "observed_turn_states": {"type": "array", "maxItems": 4,
+                                                "items": {"enum": ["inProgress", "completed", "interrupted", "failed"]}},
+                   }), "schema_sha256": {"type": "object", "maxProperties": 6,
+                                        "additionalProperties": _RUNTIME_DIGEST},
+                   "schema_differences_from_0_174_0": {"type": "array", "maxItems": 6, "items": {"type": "string"}},
+                   "synthetic_dispatcher": {"const": "separate_regression_suite_not_this_job"},
+                   "write_eligible": {"const": False},
+                   "limitation": {"enum": ["positive_terminal_and_lost_ack_contract_unproven",
+                                           "sandbox_or_candidate_check_inconclusive"]},
+               })}
+_JOB_OUTPUT = _object(_JOB_FIELDS, ("job_id", "state", "write_eligible"))
+RUNTIME_EVIDENCE_TOOLS = (
+    _tool("runtime_status", "Read the current mailbox App Server compatibility observation.",
+          _object({}), output_schema=_object({**_RUNTIME_IDENTITY, "state": _RUNTIME_STATUS}, ("state",))),
+    _tool("request_runtime_qualification", "Start a bounded native evidence diagnostic only for an exact locally authorized runtime. This cannot approve dispatch.",
+          _object(_RUNTIME_IDENTITY, _RUNTIME_IDENTITY), enqueue=True, output_schema=_JOB_OUTPUT),
+    _tool("runtime_qualification_result", "Read the bounded evidence for your current exact qualification job. Do not poll.",
+          _object({"job_id": SESSION_FIELD}, ("job_id",)), output_schema=_JOB_OUTPUT),
+)
+RUNTIME_EVIDENCE_NAMES = frozenset(tool.name for tool in RUNTIME_EVIDENCE_TOOLS)
+
 class ToolFailure(Exception):
     pass
 
@@ -174,11 +219,15 @@ async def submit_tool(mailbox: Mailbox, args: dict) -> types.CallToolResult:
 
 
 def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Path | None = None,
-                   *, acceptance=None, revision=None, family=None, runtime=None, events_catalog=None, event_definitions=None) -> None:
+                   *, acceptance=None, revision=None, family=None, runtime=None, events_catalog=None, event_definitions=None, evidence_root=None) -> None:
     # Keep `scope` in the signature for compatibility with callers; the stable catalog's
     # security metadata uses the single mailbox tools scope.
     tools = [tool.model_copy(update={"meta": {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]}})
              for tool in (TOOLS if acceptance is None else [*TOOLS, DEPLOYMENT_DESCRIPTOR])]
+    if evidence_root is not None:
+        tools.extend(RUNTIME_EVIDENCE_TOOLS)
+        evidence_lock = asyncio.Lock()
+        status_cache = (0, {"state": "connection_unavailable"})
 
     def registered_sessions():
         sessions = mailbox.list_sessions()
@@ -189,6 +238,7 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
         return types.ListToolsResult(tools=tools)
 
     async def call_tool(_context, params: types.CallToolRequestParams):
+        nonlocal status_cache
         args = params.arguments or {}
         eligible = family() if family is not None else None
         started = acceptance.clock() if acceptance is not None and eligible else None
@@ -237,6 +287,37 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
                 except (AcceptanceError, OSError, sqlite3.Error):
                     raise ToolFailure("Deployment acceptance unavailable or invalid.") from None
                 wrap = False
+            elif evidence_root is not None and params.name in RUNTIME_EVIDENCE_NAMES:
+                from runtime_evidence import EvidenceError, evidence_store, observe, start_request
+
+                if not eligible or adapter_db is None:
+                    raise ToolFailure("A current Tools grant is required.")
+                try:
+                    if params.name == "runtime_qualification_result":
+                        if set(args) != {"job_id"}:
+                            raise EvidenceError("Expected an opaque qualification job ID.")
+                        result = await run_in_threadpool(evidence_store(evidence_root).result, eligible, args["job_id"])
+                    else:
+                        if evidence_lock.locked():
+                            raise EvidenceError("Runtime observation is busy.")
+                        async with evidence_lock:
+                            if params.name == "runtime_status":
+                                if args:
+                                    raise EvidenceError("Runtime status takes no arguments.")
+                                now = asyncio.get_running_loop().time()
+                                if now >= status_cache[0]:
+                                    observed = await observe(adapter_db)
+                                    status_cache = (asyncio.get_running_loop().time() + 5, observed)
+                                result = status_cache[1]
+                            else:
+                                if acceptance is not None and await run_in_threadpool(acceptance.admissions_closed):
+                                    raise EvidenceError("Deployment verification is active.")
+                                result = await start_request(evidence_root, adapter_db, eligible, args)
+                    wrap = False
+                except EvidenceError as error:
+                    raise ToolFailure(str(error)) from None
+                except (OSError, sqlite3.Error, ValueError, RuntimeError):
+                    raise ToolFailure("Runtime evidence is unavailable.") from None
             elif params.name == "send_prompt":
                 if acceptance is not None:
                     try:

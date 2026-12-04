@@ -196,7 +196,7 @@ class HostTests(unittest.TestCase):
         from deployment_echo import PREFIX
         from deployment_acceptance import PROBE_SESSION
         from deployment_observations import LINKS, MARKER, REGISTRY_CONTRACT, BASE_TOOLS_DIGEST, release_registry
-        from mailbox_tools import TOOLS, DEPLOYMENT_DESCRIPTOR, register_tools
+        from mailbox_tools import TOOLS, DEPLOYMENT_DESCRIPTOR, RUNTIME_EVIDENCE_TOOLS, register_tools
         from notification_rpc import EventsRPC
         from runtime_notifications import DEFINITION
         from mcp import types
@@ -207,7 +207,7 @@ class HostTests(unittest.TestCase):
 
         synthetic = types.Tool(name="synthetic_reviewed_fixture", description="Isolated test only.",
                                inputSchema={"type": "object", "additionalProperties": False})
-        actual = [*TOOLS, DEPLOYMENT_DESCRIPTOR, synthetic]
+        actual = [*TOOLS, DEPLOYMENT_DESCRIPTOR, *RUNTIME_EVIDENCE_TOOLS, synthetic]
         no_event_tools = types.ListToolsResult(tools=[])
         definitions = [EventsRPC(None, None, None, require_explicit_all=True).definition(), DEFINITION]
         expected = release_registry(types.ListToolsResult(tools=actual), no_event_tools, definitions)
@@ -252,7 +252,8 @@ class HostTests(unittest.TestCase):
             app, events, _ = build_production_app(ORIGIN, oauth_db, metadata, mailbox_db=messages,
                                                   adapter_db=adapter, acceptance=self.state, revision=self.target,
                                                   runtime=self.host.acceptance_runtime,
-                                                  registry_reporter=report_registry if pinned else None)
+                                                  registry_reporter=report_registry if pinned else None,
+                                                  evidence_root=root if pinned else None)
         if pinned:
             events.state.notification_store.set_enabled(True)
         events.state.notification_dispatcher.start = AsyncMock()

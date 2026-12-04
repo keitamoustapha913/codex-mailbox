@@ -36,6 +36,7 @@ FILES = {
     "events": ".mailbox_oauth/mailbox-events.db",
 }
 RUNTIME_LEDGER = ".mailbox_messages/runtime-events.db"
+EVIDENCE_LEDGER = ".mailbox_adapter/runtime-evidence.db"
 SERVICES = ("mailbox", "adapter")
 WORK = "'completed','failed','interrupted'"
 BRANCHES = {
@@ -166,6 +167,11 @@ class HostMaintenance:
             with read_db(optional) as db:
                 quiet = quiet and db.execute("""SELECT 1 FROM notification_deliveries
                     WHERE state IN ('pending','retrying','leased') AND expires_at>? LIMIT 1""", (stamp(),)).fetchone() is None
+        evidence = self.root / EVIDENCE_LEDGER
+        if os.path.lexists(evidence):
+            with read_db(evidence) as db:
+                quiet = quiet and db.execute("""SELECT 1 FROM job
+                    WHERE state IN ('requested','running') AND created + 90 > ? LIMIT 1""", (time.time(),)).fetchone() is None
         return [sid, principal, epoch], quiet, bool(delivered)
 
     def correlated_report(self, m, j, task, expected=None):
@@ -258,6 +264,8 @@ class HostMaintenance:
         paths = {name: self.root / file for name, file in FILES.items()}
         if os.path.lexists(self.root / RUNTIME_LEDGER):
             paths["runtime-events"] = self.root / RUNTIME_LEDGER
+        if os.path.lexists(self.root / EVIDENCE_LEDGER):
+            paths["runtime-evidence"] = self.root / EVIDENCE_LEDGER
         return paths
 
     def integrity(self):

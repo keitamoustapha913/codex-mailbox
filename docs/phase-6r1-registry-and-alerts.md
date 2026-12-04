@@ -121,5 +121,6 @@ subscribers are never selected by the older report writer. An outage of
 the host, HTTP service, tunnel or dispatcher can prevent notification.
 Automatic lease renewal and exactly-once UI display remain unverified.
 
-Remote qualification and delegated approval are outside this release.
+The cumulative [runtime evidence release](phase-6r1c-native-evidence.md)
+adds evidence-only Tools operations. Delegated approval remains unavailable.
 The local Phase 6R `approve-runtime` procedure remains available.
