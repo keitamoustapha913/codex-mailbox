@@ -121,7 +121,7 @@ class StackChecks:
     def start_daemon(self) -> None:
         """Start Codex's managed daemon only after checking the CLI version and login."""
         status = self._probe_daemon()
-        if status == "ready":
+        if status in {"ready", "qualification_pending"}:
             return None
         if status == "conflict":
             raise StackCheckError("The Codex daemon socket conflicts with the supported local setup.")
@@ -274,7 +274,10 @@ class StackChecks:
             _validate_socket_path(self.socket_path)
         except (OSError, ConnectionError, ValueError):
             return "conflict"
-        return "ready" if self._daemon_identity_matches() else "conflict"
+        version = self._daemon_reported_version()
+        if version is None:
+            return "conflict"
+        return "ready" if version in SUPPORTED_APP_SERVER_VERSIONS else "qualification_pending"
 
     def _codex_version_supported(self, *, clean_auth_env: bool = True) -> bool:
         result = self._run_silently(["codex", "--version"], clean_auth_env=clean_auth_env)
@@ -292,29 +295,31 @@ class StackChecks:
         status = ((result.stdout or "") + "\n" + (result.stderr or "")).lower()
         return "logged in using chatgpt" in status or "logged in to chatgpt" in status
 
-    def _daemon_identity_matches(self) -> bool:
+    def _daemon_reported_version(self) -> str | None:
         if not self._codex_version_supported():
-            return False
+            return None
         result = self._run_silently(["codex", "app-server", "daemon", "version"])
         if result is None or result.returncode != 0:
-            return False
+            return None
         try:
             payload = json.loads(result.stdout)
         except (TypeError, ValueError):
-            return False
+            return None
         if not isinstance(payload, dict):
-            return False
+            return None
         cli_version = payload.get("cliVersion", payload.get("cli_version"))
         daemon_version = payload.get(
             "daemonVersion", payload.get("appServerVersion", payload.get("daemon_version"))
         )
         socket_identity = payload.get("socketPath", payload.get("socket_path"))
-        return (
-            cli_version == SUPPORTED_VERSION
-            and daemon_version in SUPPORTED_APP_SERVER_VERSIONS
-            and isinstance(socket_identity, str)
-            and Path(socket_identity).resolve() == self.socket_path.resolve()
-        )
+        if (cli_version == SUPPORTED_VERSION and isinstance(socket_identity, str)
+                and Path(socket_identity).resolve() == self.socket_path.resolve()):
+            if isinstance(daemon_version, str) and re.fullmatch(
+                r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", daemon_version
+            ):
+                return daemon_version
+            return "unknown"
+        return None
 
     def _state_conflicts(self) -> list[str]:
         directories = (".mailbox_oauth", ".mailbox_messages", ".mailbox_adapter")

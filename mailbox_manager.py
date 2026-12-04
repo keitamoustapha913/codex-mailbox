@@ -102,7 +102,7 @@ class Stack:
         self.output = output
 
     def ownership(self, name, state):
-        if name == "codex" and state == "ready":
+        if name == "codex" and state in {"ready", "qualification_pending"}:
             return "shared"
         if self.registry.owned(name):
             return "owned"
@@ -138,7 +138,8 @@ class Stack:
     def wait_for(self, name):
         deadline = time.monotonic() + STARTUP_SECONDS[name]
         while True:
-            if self.checks.probe(name) == "ready":
+            state = self.checks.probe(name)
+            if state == "ready" or (name == "codex" and state == "qualification_pending"):
                 return
             if name != "codex" and not self.registry.owned(name):
                 raise CommandError(f"{LABELS[name]} exited before becoming ready. Check codex-mailbox logs.")
@@ -153,8 +154,8 @@ class Stack:
         try:
             for name in SERVICES:
                 state = self.checks.probe(name)
-                if state == "ready":
-                    self.output(f"{LABELS[name]}: ready ({self.ownership(name, state)})")
+                if state == "ready" or (name == "codex" and state == "qualification_pending"):
+                    self.output(f"{LABELS[name]}: {state} ({self.ownership(name, state)})")
                     continue
                 if self.registry.owned(name):
                     self.wait_for(name)
@@ -439,15 +440,29 @@ def run(args):
     stack = Stack(ROOT, RUNTIME, registry, checks)
     if args.command in ("list", "status"):
         adapter_state = checks.probe("adapter")
+        bindings, counts = local_tables()
+        links = list(bindings.values()) if bindings else []
         if args.command == "status":
             readiness = {}
             for name in SERVICES:
                 state = adapter_state if name == "adapter" else checks.probe(name)
                 readiness[name] = state
-                print(f"{LABELS[name]}: {state} ({stack.ownership(name, state)})")
+                if name == "codex" and state in {"ready", "qualification_pending"}:
+                    from adapter.journal import Link
+                    from adapter.runtime import RuntimePolicy
+                    from codex_adapter import runtime_status
+
+                    sockets = [Link(**{key: row[key] for key in Link.__dataclass_fields__})
+                               for row in links if row["socket_path"] == str(checks.socket_path)]
+                    native = asyncio.run(runtime_status(checks.socket_path, RuntimePolicy(ROOT / ".mailbox_adapter"), sockets))
+                    version = native.get("version", "unknown")
+                    print(f"{LABELS[name]}: {native['state']} (shared, version {version})")
+                    if native["state"] == "read_only":
+                        for session, observation in native.get("observations", {}).items():
+                            print(f"  {session}: read-only native {observation['native_state']}; dispatch held")
+                else:
+                    print(f"{LABELS[name]}: {state} ({stack.ownership(name, state)})")
             print("OAuth protected endpoint: " + ("challenge and discovery verified" if readiness["mailbox"] == "ready" else "not ready"))
-        bindings, counts = local_tables()
-        links = list(bindings.values()) if bindings else []
         if args.command == "status":
             running = sum(counts.get(s, 0) for s in ("running", "awaiting_approval", "awaiting_user_input"))
             print(f"Tasks: {counts.get('pending', 0)} pending, {counts.get('queued', 0)} queued, "

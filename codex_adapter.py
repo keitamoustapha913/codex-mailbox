@@ -4,17 +4,19 @@ import argparse
 import asyncio
 from dataclasses import asdict
 import json
+import re
 import os
 from pathlib import Path
 import sqlite3
 from uuid import UUID
 
-from adapter.dispatcher import Dispatcher, read_binding
+from adapter.dispatcher import Dispatcher, probe_runtime_binding, read_binding
 from adapter.journal import Journal, Link, journal_database
 from adapter.recovery import pages
 from adapter.restore_report import restore
 from adapter.rpc_client import RpcClient, RpcError, UnsupportedAppServerVersion, verify_cli_version
 from adapter.service import AdapterService, LockBusy, ServiceControl
+from adapter.runtime import IncompatibleProtocol, RuntimeIdentityChanged, RuntimePolicy, VERIFIED
 from mailbox_store import Mailbox, MailboxError, mailbox_database, require_id
 from notification_store import NotificationStore
 
@@ -47,6 +49,14 @@ def parse_args():
     link.add_argument("--cwd", required=True, type=Path)
     link.add_argument("--allow-resume", action="store_true", help="Allow the adapter to open this saved thread")
     add_socket(link)
+    inspect_runtime = commands.add_parser("runtime-status", help="Inspect a bound App Server runtime without claiming work")
+    add_socket(inspect_runtime)
+    approve = commands.add_parser("approve-runtime", help="Record an explicit, offline-reviewed local runtime qualification")
+    add_socket(approve)
+    approve.add_argument("--version", required=True)
+    approve.add_argument("--fingerprint", required=True)
+    approve.add_argument("--schema-evidence", type=Path, required=True)
+    approve.add_argument("--behavior-evidence", type=Path, required=True)
     commands.add_parser("list", help="List explicit links")
     commands.add_parser("status", help="Show the service, links, and dispatch metadata")
     unlink = commands.add_parser("unlink", help="Remove an idle link")
@@ -134,8 +144,66 @@ def review_dispatch(args, mailbox, journal, control):
         return journal.update(args.task_id, state="abandoned", recovery_state=None)
 
 
+async def runtime_status(socket_path, policy, links):
+    result = {}
+    try:
+        # Keep the read budget independent of how many links are registered.
+        async with asyncio.timeout(8), RpcClient(socket_path, request_timeout=2, runtime_policy=policy) as client:
+            qualified = client.dispatch_ready
+            result = {"version": client.server_version, "sha256": client.runtime_fingerprint,
+                      "incarnation_sha256": client.incarnation_digest()}
+            if qualified and VERIFIED.get(client.server_version) == client.runtime_fingerprint:
+                return {**result, "state": "qualified"}
+            try:
+                samples = {}
+                for link in links[:4]:
+                    samples[link.session_id] = await probe_runtime_binding(client, link)
+                result["observations"] = samples
+            except (IncompatibleProtocol, RpcError):
+                return {**result, "state": "protocol_incompatible"}
+            if not samples:
+                return {**result, "state": "unqualified"}
+            return {**result, "state": "qualified" if qualified else "read_only"}
+    except IncompatibleProtocol:
+        return {**result, "state": "protocol_incompatible"}
+    except RuntimeIdentityChanged:
+        return {**result, "state": "identity_unavailable"}
+    except (OSError, RpcError, TimeoutError):
+        return {**result, "state": "connection_unavailable"}
+
+
+async def inspect_runtime(args):
+    from mailbox_session_metadata import read_bindings
+
+    path = args.socket.absolute()
+    links = read_bindings(args.state_dir.absolute() / "adapter.db") or {}
+    bindings = [Link(**{key: row[key] for key in Link.__dataclass_fields__})
+                for row in links.values() if row["socket_path"] == str(path)]
+    policy = RuntimePolicy(args.state_dir.absolute())
+    return await runtime_status(path, policy, bindings)
+
+
 async def run(args):
+    if args.command == "runtime-status":
+        return await inspect_runtime(args)
+    if args.command == "approve-runtime":
+        result = await inspect_runtime(args)
+        if (result["state"] not in {"read_only", "qualified"}
+                or (result.get("version"), result.get("sha256")) != (args.version, args.fingerprint)
+                or re.fullmatch(r"[a-f0-9]{64}", args.fingerprint) is None):
+            raise MailboxError("The live runtime and bounded probes did not match the reviewed qualification.")
+        policy = RuntimePolicy(args.state_dir.absolute())
+
+        def recheck():
+            fresh = asyncio.run(inspect_runtime(args))
+            keys = ("version", "sha256", "incarnation_sha256")
+            if fresh["state"] not in {"read_only", "qualified"} or any(fresh.get(k) != result[k] for k in keys):
+                raise MailboxError("The live runtime changed during qualification. Review the current peer.")
+
+        return await asyncio.to_thread(policy.store, args.version, args.fingerprint,
+                                       args.schema_evidence, args.behavior_evidence, recheck=recheck)
     if args.command == "restore-report":
+        args.runtime_policy = RuntimePolicy(args.state_dir.absolute())
         return await restore(args)
     if args.command == "discover":
         return await discover(args)
@@ -173,7 +241,9 @@ async def run(args):
     if args.command == "review":
         return review_dispatch(args, mailbox, journal, control)
     await verify_cli_version()
-    await AdapterService(Dispatcher(mailbox, journal), control).run()
+    policy = RuntimePolicy(args.state_dir.absolute())
+    await AdapterService(Dispatcher(mailbox, journal), control,
+                         lambda socket: RpcClient(socket, runtime_policy=policy)).run()
     return {"stopped": True}
 
 

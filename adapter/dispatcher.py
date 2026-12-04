@@ -36,6 +36,25 @@ async def read_binding(client, link):
     return thread
 
 
+async def probe_runtime_binding(client, link):
+    """Observe bounded native metadata without reconciling or publishing work."""
+    from .runtime import check_probe
+
+    async def probe(method, **params):
+        arguments = {"threadId": link.thread_id, **params}
+        return check_probe(method, arguments, await client.call(method, arguments))
+
+    async with asyncio.timeout(4):
+        result = await probe("thread/read")
+        thread = result["thread"]
+        if thread["cwd"] != link.cwd:
+            raise ConnectionError("The registered Codex thread or working directory does not match.")
+        queue = await probe("thread/queue/list", limit=1)
+        turns = await probe("thread/turns/list", limit=1, itemsView="notLoaded")
+        return {"native_state": thread["status"]["type"], "queue_sample": queue["data"],
+                "latest_turn_sample": turns["data"], "sample_only": True}
+
+
 class Attachment:
     """Connection-scoped thread subscription and event state."""
 
@@ -56,6 +75,8 @@ class Dispatcher:
         self.journal = journal
 
     async def cycle(self, link, client, attachment=None):
+        if getattr(client, "runtime_policy", None) is not None:
+            client.require_dispatch()
         attachment = attachment if attachment is not None else Attachment()
         task = self.mailbox.adapter_active(link.session_id)
         if task is None:
@@ -225,6 +246,8 @@ class Dispatcher:
         return self.review_required(link, task, reason)
 
     async def update_from_turn(self, link, client, task, turn, observed, thread_status, rollout=None):
+        if getattr(client, "runtime_policy", None) is not None:
+            client.require_dispatch()
         task_id = task["task_id"]
         status = turn.get("status")
         if status == "inProgress" and (turn.get("startedAt") is not None or turn["id"] in observed.turns):
@@ -280,6 +303,8 @@ class Dispatcher:
             return self.review_required(link, task, "conflicting_final_identity")
         if CREDENTIAL_MARKERS.search(item["text"]):
             return self.review_required(link, task, "final_may_contain_credentials")
+        if getattr(client, "runtime_policy", None) is not None:
+            client.require_dispatch()
         self.journal.update(task_id, final_item_id=item["id"])
         try:
             self.mailbox.adapter_update(link.session_id, task_id, "completed", report=item["text"],

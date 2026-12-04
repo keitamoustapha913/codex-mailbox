@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,9 @@ from typing import Any
 
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
+
+from .runtime import (IncompatibleProtocol, QualificationRequired, RuntimeIdentityChanged,
+                      check_probe, file_identity, process_identity)
 
 
 SUPPORTED_VERSION = "0.172.0"  # Standalone CLI used for local daemon management.
@@ -185,9 +189,15 @@ def _validate_directory_ancestry(directory: Path) -> None:
 class RpcClient:
     """One WebSocket JSON-RPC connection that never answers server requests."""
 
-    def __init__(self, socket_path: str | Path, *, request_timeout: float = 20.0):
+    def __init__(self, socket_path: str | Path, *, request_timeout: float = 20.0, runtime_policy=None):
         self.socket_path = Path(socket_path)
         self.request_timeout = request_timeout
+        self.runtime_policy = runtime_policy
+        self.runtime_fingerprint = None
+        self.dispatch_ready = runtime_policy is None
+        self._peer_pid = None
+        self._peer_identity = None
+        self._endpoint_identity = None
         self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=512)
         self.connected = False
         self.server_version: str | None = None
@@ -200,11 +210,22 @@ class RpcClient:
     async def __aenter__(self) -> "RpcClient":
         self._resolved_socket_path = _validate_socket_path(self.socket_path)
         try:
+            if self.runtime_policy:
+                self._endpoint_identity = self._endpoint()
             self._websocket = await unix_connect(
                 path=str(self._resolved_socket_path), uri="ws://localhost", open_timeout=5,
                 close_timeout=1, max_size=16 * 1024 * 1024,
             )
-            self._verify_peer_uid()
+            pid = self._verify_peer_uid()
+            if self.runtime_policy:
+                if pid is None:
+                    raise RuntimeIdentityChanged("Peer identity is unavailable on this platform.")
+                self._peer_pid = pid
+                self._peer_identity = process_identity(pid)
+                self.check_runtime()
+                self.runtime_fingerprint = await asyncio.to_thread(
+                    self.runtime_policy.fingerprint, pid, self._peer_identity)
+                self.check_runtime()
             self.connected = True
             self._reader_task = asyncio.create_task(self._reader())
             result = await self._request(
@@ -217,7 +238,12 @@ class RpcClient:
             user_agent = result.get("userAgent") if isinstance(result, dict) else None
             # On a shared server the first client may have selected the product name.
             version = _app_server_version(user_agent)
-            if version not in SUPPORTED_APP_SERVER_VERSIONS:
+            if self.runtime_policy:
+                if version is None:
+                    raise IncompatibleProtocol("The App Server did not identify its protocol runtime.")
+                self.check_runtime()
+                self.dispatch_ready = self.runtime_policy.approved(version, self.runtime_fingerprint)
+            elif version not in SUPPORTED_APP_SERVER_VERSIONS:
                 raise UnsupportedAppServerVersion(version)
             self.server_version = version
             await self._send({"method": "initialized", "params": {}})
@@ -237,22 +263,65 @@ class RpcClient:
             raise ConnectionError("The Codex App Server is disconnected")
         if not isinstance(method, str) or not method:
             raise ValueError("An RPC method is required")
-        return await self._request(method, params)
+        if self.runtime_policy:
+            self.check_runtime()
+            if self.dispatch_ready:
+                self.require_dispatch()
+            else:
+                check_probe(method, params)
+        try:
+            result = await self._request(method, params)
+        except RpcError as error:
+            if self.runtime_policy and not self.dispatch_ready and error.kind == "invalid_request":
+                raise IncompatibleProtocol("The App Server refused a required read-only probe.") from None
+            raise
+        if self.runtime_policy:
+            self.check_runtime()
+            if self.dispatch_ready:
+                self.require_dispatch()
+            else:
+                return check_probe(method, params, result)
+        return result
 
-    def _verify_peer_uid(self) -> None:
+    def _endpoint(self):
+        resolved = _validate_socket_path(self.socket_path)
+        return (resolved, file_identity(self.socket_path.lstat()), file_identity(resolved.lstat()))
+
+    def incarnation_digest(self):
+        self.check_runtime()
+        identity = (self._peer_pid, self._peer_identity, self._endpoint_identity)
+        return sha256(repr(identity).encode()).hexdigest()
+
+    def check_runtime(self):
+        try:
+            current_endpoint = self._endpoint()
+        except (OSError, ValueError):
+            raise RuntimeIdentityChanged("The App Server socket identity changed.") from None
+        if (current_endpoint != self._endpoint_identity or current_endpoint[0] != self._resolved_socket_path
+                or process_identity(self._peer_pid) != self._peer_identity):
+            raise RuntimeIdentityChanged("The App Server runtime identity changed.")
+
+    def require_dispatch(self):
+        if self.runtime_policy:
+            self.check_runtime()
+            if not self.dispatch_ready or not self.runtime_policy.approved(self.server_version, self.runtime_fingerprint):
+                raise QualificationRequired("App Server dispatch requires exact runtime qualification.")
+
+    def _verify_peer_uid(self) -> int | None:
         if not hasattr(socket, "SO_PEERCRED"):
             return
         transport_socket = self._websocket.transport.get_extra_info("socket")
         if transport_socket is None:
             raise ConnectionError("The Codex App Server peer could not be verified")
         try:
-            _, peer_uid, _ = struct.unpack(
+            pid, peer_uid, _ = struct.unpack(
                 "3i", transport_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             )
         except (OSError, AttributeError):
             raise ConnectionError("The Codex App Server peer could not be verified") from None
         if peer_uid != os.getuid():
             raise ConnectionError("The Codex App Server peer is not owned by this user")
+        return pid
 
     async def _send(self, message: dict) -> None:
         if not self.connected or self._websocket is None:
@@ -287,7 +356,7 @@ class RpcClient:
             raise RpcError(code if isinstance(code, int) else -32603, message if isinstance(message, str) else "")
         result = response.get("result")
         if not isinstance(result, dict):
-            raise ConnectionError("The Codex RPC response was invalid")
+            raise IncompatibleProtocol("The Codex RPC response was invalid")
         return result
 
     async def _reader(self) -> None:
@@ -299,7 +368,7 @@ class RpcClient:
                     continue
                 if not isinstance(message, dict):
                     continue
-                if "id" in message and ("result" in message or "error" in message):
+                if type(message.get("id")) is int and ("result" in message or "error" in message):
                     future = self._pending.get(message["id"])
                     if future is not None and not future.done():
                         future.set_result(message)

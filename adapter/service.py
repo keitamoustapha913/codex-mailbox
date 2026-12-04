@@ -9,8 +9,9 @@ import signal
 import sqlite3
 import stat
 
-from .dispatcher import Attachment, read_binding
+from .dispatcher import Attachment, probe_runtime_binding, read_binding
 from .rpc_client import RpcClient, RpcError
+from .runtime import IncompatibleProtocol, VERIFIED
 
 POLL_SECONDS = 1.0
 RECONNECT_SECONDS = 3.0
@@ -90,6 +91,12 @@ class AdapterService:
         while True:
             try:
                 async with self.client_factory(link.socket_path) as client:
+                    if getattr(client, "runtime_policy", None) is not None:
+                        if not client.dispatch_ready:
+                            await self.observe_unqualified(link, client)
+                            continue
+                        if VERIFIED.get(client.server_version) != client.runtime_fingerprint:
+                            await probe_runtime_binding(client, link)
                     attachment = Attachment()
                     self.thread_name(link, await read_binding(client, link))
                     next_name_refresh = loop.time() + THREAD_NAME_REFRESH_SECONDS
@@ -121,6 +128,8 @@ class AdapterService:
             except RpcError as error:
                 status = "writer_unavailable" if error.kind == "writer_conflict" else "protocol_error"
                 self.health(link.session_id, status)
+            except IncompatibleProtocol:
+                self.health(link.session_id, "protocol_error")
             except (OSError, TimeoutError):
                 self.health(link.session_id, "connection_unavailable")
             except sqlite3.Error:
@@ -129,6 +138,17 @@ class AdapterService:
                 # Never print protocol payloads or tracebacks from a worker. Other links can still progress.
                 self.health(link.session_id, "protocol_error")
             await asyncio.sleep(RECONNECT_SECONDS)
+
+    async def observe_unqualified(self, link, client):
+        # Keep the read-only socket. Check qualification without repeatedly
+        # walking histories or hashing the same executable.
+        await probe_runtime_binding(client, link)
+        while client.connected:
+            self.health(link.session_id, "connection_unavailable")
+            await asyncio.sleep(RECONNECT_SECONDS)
+            client.check_runtime()
+            if client.runtime_policy.approved(client.server_version, client.runtime_fingerprint):
+                return
 
     async def run(self):
         workers = {}

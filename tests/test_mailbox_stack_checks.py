@@ -183,7 +183,7 @@ class StackChecksTests(unittest.TestCase):
             ),
         )
         try:
-            for daemon_version, expected in (("0.172.0", "ready"), ("0.173.0", "ready"), ("0.174.0", "ready"), ("0.175.0", "conflict")):
+            for daemon_version, expected in (("0.172.0", "ready"), ("0.173.0", "ready"), ("0.174.0", "ready"), ("0.175.0", "qualification_pending")):
                 with self.subTest(daemon_version=daemon_version):
                     self.assertEqual(checks.probe("daemon"), expected)
         finally:

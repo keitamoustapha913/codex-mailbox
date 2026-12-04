@@ -14,10 +14,11 @@ import tempfile
 import time
 
 from mailbox_store import Mailbox, MailboxError, require_id, require_message
-from .dispatcher import CREDENTIAL_MARKERS, FINAL_EVIDENCE_REASONS, read_binding
+from .dispatcher import CREDENTIAL_MARKERS, FINAL_EVIDENCE_REASONS, probe_runtime_binding, read_binding
 from .journal import Journal, Link
 from .provenance import EvidenceError, attested_final, saved_final
 from .recovery import HistoryLimit, final_items, find_user_items, pages, read_turn
+from .runtime import VERIFIED
 from .rpc_client import RpcClient
 from .service import ServiceControl, lock_file
 
@@ -131,10 +132,18 @@ async def read_historical_turn(client, thread_id, turn_id):
     return target[0]
 
 
-async def collect(task, dispatch, link, turn_id, user_item_id, *, manual=False):
+async def collect(task, dispatch, link, turn_id, user_item_id, *, manual=False, runtime_policy=None):
     if dispatch["turn_id"] not in (None, turn_id) or dispatch["user_item_id"] not in (None, user_item_id):
         raise MailboxError("The supplied turn or user item conflicts with the journal.")
-    async with RpcClient(link.socket_path) as client:
+    if runtime_policy is None:
+        connection = RpcClient(link.socket_path)
+    else:
+        connection = RpcClient(link.socket_path, runtime_policy=runtime_policy)
+    async with connection as client:
+        if runtime_policy is not None:
+            client.require_dispatch()
+            if VERIFIED.get(client.server_version) != client.runtime_fingerprint:
+                await probe_runtime_binding(client, link)
         thread = await read_binding(client, link)
         state = thread["status"]["type"]
         attested_active = manual and state == "active"
@@ -181,6 +190,8 @@ async def collect(task, dispatch, link, turn_id, user_item_id, *, manual=False):
             )
         else:
             item = await asyncio.to_thread(saved_final, *source_args)
+        if runtime_policy is not None:
+            client.require_dispatch()
     report = item["text"]
     require_message(report, "Report")
     if CREDENTIAL_MARKERS.search(report):
@@ -259,10 +270,13 @@ def _check_capture(evidence, *, review=False):
                     raise MailboxError("Private response review needs a local controlling terminal.") from None
 
 
-async def _collect_with_deadline(task, dispatch, link, turn, user_item, manual):
+async def _collect_with_deadline(task, dispatch, link, turn, user_item, manual, runtime_policy=None):
     try:
         async with asyncio.timeout(30):
-            return await collect(task, dispatch, link, turn, user_item, manual=manual)
+            options = {"manual": manual}
+            if runtime_policy is not None:
+                options["runtime_policy"] = runtime_policy
+            return await collect(task, dispatch, link, turn, user_item, **options)
     except (EvidenceError, HistoryLimit, TimeoutError) as exc:
         raise MailboxError(str(exc) or "The saved evidence read exceeded its deadline.") from None
 
@@ -272,6 +286,7 @@ async def restore(args):
     require_id(args.task_id, "task")
     manual = getattr(args, "owner_attested", False)
     review = getattr(args, "review_response", False)
+    runtime_policy = getattr(args, "runtime_policy", None)
     if review and (not manual or args.apply):
         raise MailboxError("Private response review is available only in the owner-attested dry run.")
     message_db = args.mailbox_state_dir.absolute() / "messages.db"
@@ -295,7 +310,7 @@ async def restore(args):
         task, dispatch, current_link = load_state(message_db, journal_db, args.task_id, manual=manual)
         if current_link != link:
             raise MailboxError("The session binding changed during review.")
-        evidence = await _collect_with_deadline(task, dispatch, link, turn, user_item, manual)
+        evidence = await _collect_with_deadline(task, dispatch, link, turn, user_item, manual, runtime_policy)
         meta = evidence.metadata()
         if dispatch["final_item_id"] not in (None, evidence.final_item) or (
             task["status"] == "completed" and task["report"] != evidence.report
@@ -314,11 +329,13 @@ async def restore(args):
             return dict(meta, result="already_completed")
         receipt = dict(meta, owner_attestation="accepted_local_history_with_stated_limits") if manual else meta
         backup_count = make_backups(message_db.parent.parent, message_db, journal_db, args.backup_dir, receipt)
-        if manual:
-            fresh = await _collect_with_deadline(task, dispatch, link, turn, user_item, manual)
+        if manual or runtime_policy is not None:
+            fresh = await _collect_with_deadline(task, dispatch, link, turn, user_item, manual, runtime_policy)
             if fresh.metadata() != meta or fresh.report != evidence.report:
-                raise MailboxError("The owner-attested evidence changed during backup.")
-            _check_capture(fresh)
+                raise MailboxError("The owner-attested evidence changed during backup." if manual
+                                   else "The saved evidence changed during backup.")
+            if manual:
+                _check_capture(fresh)
         latest, latest_dispatch, latest_link = load_state(message_db, journal_db, args.task_id, manual=manual)
         if (latest, latest_dispatch, latest_link) != (task, dispatch, link):
             raise MailboxError("Mailbox or journal state changed during backup.")
