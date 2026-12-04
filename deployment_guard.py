@@ -40,7 +40,7 @@ TERMINAL = frozenset({"accepted", "aborted", "rolled_back"})
 class Guard:
     def __init__(self, state: Acceptance, maintenance: Maintenance, revision: str,
                  *, wait_until: float, cutover_seconds: int, recovery_seconds: int, echo_required: bool = False,
-                 cutover: str | None = None):
+                 cutover: str | None = None, registry_manifest=None):
         if not (0 < cutover_seconds <= 600 and 0 < recovery_seconds <= 600):
             raise ValueError("Invalid maintenance deadline.")
         self.state = state
@@ -48,6 +48,7 @@ class Guard:
         self.revision = revision
         self.policy = ECHO_REQUIRED if echo_required else DEDICATED
         self.cutover = cutover
+        self.registry_manifest = registry_manifest
         self.wait_until = wait_until
         self.cutover_seconds = cutover_seconds
         self.recovery_seconds = recovery_seconds
@@ -59,6 +60,12 @@ class Guard:
             if row["revision"] != self.revision or (self.cutover is not None and row["cutover"] != self.cutover):
                 raise AcceptanceError()
             yield db, row
+
+    def _registry_matches(self, row):
+        try:
+            return self.state.registry_manifest(row) == self.registry_manifest
+        except AcceptanceError:
+            return False
 
     def _phase(self, phase, deadline=None):
         with self._row() as (db, _):
@@ -111,7 +118,9 @@ class Guard:
         # can only lead to recovery on the next supervisor invocation.
         self._phase("cutover", self.state.clock() + self.cutover_seconds)
         try:
-            if not self.maintenance.quiesce():
+            with self._row() as (_, row):
+                valid_registry = self._registry_matches(row)
+            if not valid_registry or not self.maintenance.quiesce():
                 return self._restore()
             self._check_deadline()
             self.maintenance.backup()
@@ -139,10 +148,11 @@ class Guard:
                 if phase in TERMINAL:
                     return phase
                 if phase == "remote":
-                    receipt = self.state.receipt_valid(db, row, self.policy)
+                    receipt = self._registry_matches(row) and self.state.receipt_valid(db, row, self.policy)
                     runtime_valid = (self.policy == DEDICATED
                                      or ("runtime" in row.keys()
                                          and self.state._runtime(row, self.maintenance.acceptance_runtime())))
+                    runtime_valid = runtime_valid and self._registry_matches(row)
                     if receipt and runtime_valid:
                         phase = "confirm_local"
                     elif runtime_valid and self.state.window_valid(row, now):
@@ -151,7 +161,8 @@ class Guard:
                         # Serialize expiry against acknowledgement ingestion.
                         db.execute("""UPDATE cutover SET phase='rolling_back', phase_deadline=?,
                                    challenge=NULL WHERE id=1""", (now + self.recovery_seconds,))
-                if phase == "prepared" and (now >= self.wait_until or self.state.policy(row) != self.policy):
+                if phase == "prepared" and (now >= self.wait_until or self.state.policy(row) != self.policy
+                                            or not self._registry_matches(row)):
                     db.execute("UPDATE cutover SET phase='aborted' WHERE id=1")
                     return "aborted"
 
@@ -175,7 +186,7 @@ class Guard:
                     except Exception:
                         return self._restore()
                     with self._row() as (db, row):
-                        if (self.state.receipt_valid(db, row, self.policy)
+                        if (self._registry_matches(row) and self.state.receipt_valid(db, row, self.policy)
                                 and (self.policy == DEDICATED
                                      or (self.state._runtime(row, identity)
                                          and identity == self.maintenance.acceptance_runtime()))):

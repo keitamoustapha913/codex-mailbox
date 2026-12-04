@@ -82,3 +82,52 @@ def registry_evidence(tools, events):
 
 def expected_registry():
     return {"original_sha256": DESCRIPTORS, "standalone": ADDED, "events_tool_count": 0}
+
+
+BASE_TOOLS_DIGEST = "32bc551937d608a275a0ececbcf9c621341ecd471b56536510c158192254c556"
+BASE_EVENT_DIGEST = "037f749b83ac5768b1082608e3159f5d37eb69d6abb70c91a6fe5454077cf6b9"
+REGISTRY_CONTRACT = "release-registry-v1"
+
+
+def canonical_digest(value):
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def release_registry(tools, events, definitions):
+    wire = [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools.tools]
+    return {
+        "names": [tool["name"] for tool in wire],
+        "base_tools_sha256": canonical_digest(wire[:len(ORIGINAL + ADDED)]),
+        "tools_sha256": canonical_digest(wire),
+        "events_tool_count": len(events.tools),
+        "event_names": [definition["name"] for definition in definitions],
+        "base_event_sha256": canonical_digest(definitions[0]) if definitions else None,
+        "events_sha256": canonical_digest(definitions),
+    }
+
+
+def validate_manifest(manifest, revision):
+    if (not isinstance(manifest, dict) or set(manifest) != {"contract", "revision", "registry"}
+            or manifest["contract"] != REGISTRY_CONTRACT or manifest["revision"] != revision):
+        raise ValueError("Invalid release registry manifest.")
+    registry = manifest["registry"]
+    if not isinstance(registry, dict) or set(registry) != {
+        "names", "base_tools_sha256", "tools_sha256", "events_tool_count", "event_names", "base_event_sha256", "events_sha256",
+    }:
+        raise ValueError("Invalid release registry fields.")
+    for key in ("names", "event_names"):
+        names = registry[key]
+        if (not isinstance(names, list) or not 1 <= len(names) <= 32
+                or not all(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", name) for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError("Invalid release catalog names.")
+    if (registry["names"][:len(ORIGINAL + ADDED)] != ORIGINAL + ADDED
+            or registry["base_tools_sha256"] != BASE_TOOLS_DIGEST
+            or registry["event_names"][0] != "mailbox.report_ready"
+            or registry["base_event_sha256"] != BASE_EVENT_DIGEST
+            or type(registry["events_tool_count"]) is not int or registry["events_tool_count"] != 0
+            or not all(isinstance(registry[key], str) and re.fullmatch(r"[a-f0-9]{64}", registry[key])
+                       for key in ("tools_sha256", "events_sha256"))):
+        raise ValueError("Release manifest must preserve the baseline Tools and Events boundary.")
+    return manifest

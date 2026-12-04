@@ -273,7 +273,7 @@ class DedicatedEventsTests(unittest.TestCase):
             self.assertEqual(self.rpc("/mcp", "tools/list", token=token, modern=modern).status_code, 401)
             self.assertEqual(self.rpc(EVENTS_PATH, "events/list", token=self.old.access_token, modern=modern).status_code, 401)
 
-    def receiver(self, *, match=True, public=True):
+    def receiver(self, *, match=True, public=True, delivery_status=None):
         records = {"verified": [], "deliveries": []}
 
         async def resolve(_host, _port):
@@ -282,13 +282,14 @@ class DedicatedEventsTests(unittest.TestCase):
         async def receive(_url, _addresses, headers, body, _timeout, _response_limit):
             signed = (headers["webhook-id"] + "." + headers["webhook-timestamp"] + ".").encode() + body
             signature = "v1," + base64.b64encode(hmac.digest(KEY, signed, "sha256")).decode()
-            self.assertTrue(hmac.compare_digest(signature, headers["webhook-signature"]))
+            self.assertTrue(any(hmac.compare_digest(signature, part)
+                                for part in headers["webhook-signature"].split()))
             event = json.loads(body)
             if event.get("type") == "verification":
                 records["verified"].append(True)
                 return 200, json.dumps({"challenge": event["challenge"] if match else "different"}).encode()
             records["deliveries"].append(event)
-            return 204, b""
+            return (delivery_status(event) if delivery_status else 204), b""
 
         webhook = Webhook({"connectors.api.openai.com"}, resolver=resolve, requester=receive)
         self.events.state.events_rpc.webhook = webhook
@@ -307,6 +308,60 @@ class DedicatedEventsTests(unittest.TestCase):
         self.assertEqual(self.mailbox.claim_for_adapter(session)["task_id"], task)
         self.mailbox.adapter_update(session, task, "completed", report="Internal fixture report")
         return task
+
+    def test_runtime_event_wire_signing_isolated_routing_and_restart(self):
+        from runtime_notifications import RUNTIME_EVENT
+
+        self.store.set_enabled(True)
+        access = self.authorize()["access_token"]
+        runtime = self.events.state.runtime_alerts
+        runtime.observe("/synthetic", "0.200.0", "b" * 64, qualified=False)
+        outcomes = iter((503, 204))
+        webhook, observations = self.receiver(
+            delivery_status=lambda event: next(outcomes) if event["name"] == RUNTIME_EVENT else 204)
+        worker = self.events.state.notification_dispatcher
+        worker.companion.webhook = webhook
+        self.events.state.runtime_events_rpc.webhook = webhook
+        self.assertIn("result", self.subscribe(access, {"all_sessions": True}).json())
+        request = {"name": RUNTIME_EVENT, "arguments": {"runtime_alerts": True}, "delivery": {
+            "mode": "webhook", "url": "https://connectors.api.openai.com/fixture", "secret": SIGNING_SECRET}}
+        defs = self.rpc(EVENTS_PATH, "events/list", token=access).json()["result"]["events"]
+        self.assertEqual([d["name"] for d in defs], ["mailbox.report_ready", RUNTIME_EVENT])
+        self.assertEqual(self.rpc(EVENTS_PATH, "events/subscribe", request, token=self.old.access_token).status_code, 401)
+        self.assertNotIn("result", self.rpc(EVENTS_PATH, "events/subscribe",
+                                             {**request, "arguments": {"all_sessions": True}}, token=access).json())
+        sub = self.rpc(EVENTS_PATH, "events/subscribe", request, token=access).json()["result"]["id"]
+        self.assertEqual(self.rpc(EVENTS_PATH, "events/subscribe", request, token=access).json()["result"]["id"], sub)
+        self.assertEqual(len(observations["verified"]), 3)
+        runtime.observe("/synthetic", "0.200.0", "b" * 64, qualified=False)
+        self.assertEqual(runtime.status()["pending"], 0)  # No backfill on subscribe.
+        runtime.observe("/synthetic", "0.200.0", "a" * 64, qualified=False)
+        self.complete(self.session, "Synthetic report")
+        self.assertEqual(runtime.status()["pending"], 1)
+        self.start_server()
+        worker = self.events.state.notification_dispatcher
+        worker.webhook = worker.companion.webhook = webhook
+        runtime = self.events.state.runtime_alerts
+        runtime.observe("/synthetic", "0.200.0", "a" * 64, qualified=False)
+        self.assertEqual(self.client.portal.call(worker.dispatch_once)["delivered"], 1)
+        self.assertEqual(self.client.portal.call(worker.companion.dispatch_once)["retrying"], 1)
+        with runtime.connect() as db:
+            db.execute("UPDATE notification_deliveries SET next_attempt_at='2000-01-01T00:00:00.000Z'")
+        self.assertEqual(self.client.portal.call(worker.companion.dispatch_once)["delivered"], 1)
+        self.assertEqual([x["name"] for x in observations["deliveries"]],
+                         ["mailbox.report_ready", RUNTIME_EVENT, RUNTIME_EVENT])
+        self.assertEqual(observations["deliveries"][1]["eventId"], observations["deliveries"][2]["eventId"])
+        alert = observations["deliveries"][1]
+        self.assertEqual(alert["data"]["fingerprint"], "a" * 64)
+        self.assertEqual(alert["data"]["execution_held"], True)
+        self.assertEqual(self.client.portal.call(worker.companion.dispatch_once)["attempted"], 0)
+        runtime.observe("/synthetic", "0.200.0", "a" * 64, qualified=True)
+        runtime.observe("/synthetic", "0.200.0", "a" * 64, qualified=False)
+        self.assertEqual(runtime.status()["pending"], 1)
+        self.store.set_enabled(False)
+        self.assertEqual(self.client.portal.call(worker.companion.dispatch_once)["attempted"], 0)
+        self.store.set_enabled(True)
+        self.assertEqual(self.client.portal.call(worker.companion.dispatch_once)["attempted"], 0)
 
     def test_exact_task_and_all_filters_and_callback_safety(self):
         self.store.set_enabled(True)

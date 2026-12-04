@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from deployment_acceptance import Acceptance, AcceptanceError
 from deployment_guard import Guard, TERMINAL
-from deployment_observations import LINKS
+from deployment_observations import LINKS, canonical_digest, validate_manifest
 from deployment_host import HostMaintenance, MaintenanceError, private, require
 from deployment_systemd import cgroup, current_worker, desktop, guard_options, heartbeat, unit_status
 
@@ -31,6 +31,12 @@ def private_plan(directory):
         require(re.fullmatch(r"[a-f0-9]{40}", plan[name]), "invalid_revision")
     for name in ("task", "session", "cutover"):
         require(re.fullmatch(r"[a-f0-9]{32}", plan[name]), "invalid_identity")
+    manifest = plan.get("registry_manifest")
+    digest = plan.get("registry_manifest_sha256")
+    if manifest is not None or digest is not None:
+        require(plan.get("allow_echo") is True
+                and canonical_digest(validate_manifest(manifest, plan["target"])) == digest,
+                "release_registry_mismatch")
     root = Path(plan["root"])
     uv = Path(plan["uv"])
     require(uv.is_absolute() and uv.is_file() and os.access(uv, os.X_OK), "offline_uv_unavailable")
@@ -46,7 +52,7 @@ def objects(directory):
     state = Acceptance(root / ".mailbox_oauth" / Acceptance.filename)
     guard = Guard(state, host, plan["target"], wait_until=plan["expires"],
                   cutover_seconds=240, recovery_seconds=240,
-                  echo_required=plan.get("allow_echo") is True, cutover=plan["cutover"])
+                  echo_required=plan.get("allow_echo") is True, cutover=plan["cutover"], registry_manifest=plan.get("registry_manifest"))
     return host, state, guard
 
 
@@ -109,6 +115,13 @@ def prepare(args):
     plan = {"uv": str(Path(uv).resolve()), "root": str(args.root.resolve()), "base": args.base, "target": args.target, "branch": "main",
             "task": args.task, "session": args.session, "cutover": secrets.token_hex(16),
             "expires": time.time() + args.wait_seconds, "allow_echo": args.allow_echo_acceptance}
+    require(args.registry_manifest is not None and args.registry_sha256 is not None
+            and args.allow_echo_acceptance, "explicit_registry_authorization_required")
+    private(args.registry_manifest)
+    require(args.registry_manifest.stat().st_size <= 8192, "oversized_registry_manifest")
+    manifest = validate_manifest(json.loads(args.registry_manifest.read_bytes()), args.target)
+    require(canonical_digest(manifest) == args.registry_sha256, "release_registry_digest_mismatch")
+    plan.update(registry_manifest=manifest, registry_manifest_sha256=args.registry_sha256)
     host = HostMaintenance(Path(plan["root"]), directory, plan)
     plan["desktop"] = desktop(host.run)
     plan["caller_group"] = cgroup(os.getpid())
@@ -129,7 +142,9 @@ def prepare(args):
     host.write("proposed-unit.json", {"unit": unit_name(plan), "kind": "transient", "argv": guard_command(host)})
     return {"phase": "prepared_locally", "cutover": plan["cutover"], "target": plan["target"],
             "wait_deadline_utc": datetime.fromtimestamp(plan["expires"], timezone.utc).isoformat(),
-            "registered": False}
+            "registered": False,
+            **({"registry_manifest_sha256": plan["registry_manifest_sha256"]}
+               if "registry_manifest_sha256" in plan else {})}
 
 
 def verify_supervisor_checkout(target):
@@ -150,7 +165,8 @@ def register(host, state):
     unit = unit_name(host.plan)
     require(unit_status(host.run, unit).get("LoadState") == "not-found", "unit_exists")
     state.create(host.plan["target"], host.plan["cutover"], host.plan["families"],
-                 allow_echo=host.plan.get("allow_echo") is True)
+                 allow_echo=host.plan.get("allow_echo") is True,
+                 manifest=host.plan.get("registry_manifest"))
     host.run(*guard_command(host), timeout=55)
     limit = time.monotonic() + 10
     while True:
@@ -175,6 +191,8 @@ def main():
     p.add_argument("--wait-seconds", type=int, default=600)
     p.add_argument("--allow-echo-acceptance", action="store_true",
                    help="Allow fixed authenticated task probes through echo and defer direct catalog verification, only after owner approval.")
+    p.add_argument("--registry-manifest", type=Path)
+    p.add_argument("--registry-sha256")
     for name in ("register", "ready", "status", "cancel", "run", "launch", "cleanup", "archive-terminal"):
         p = sub.add_parser(name)
         p.add_argument("directory", type=Path)

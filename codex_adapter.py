@@ -19,6 +19,7 @@ from adapter.service import AdapterService, LockBusy, ServiceControl
 from adapter.runtime import IncompatibleProtocol, RuntimeIdentityChanged, RuntimePolicy, VERIFIED
 from mailbox_store import Mailbox, MailboxError, mailbox_database, require_id
 from notification_store import NotificationStore
+from runtime_notifications import RuntimeAlerts
 
 ROOT = Path(__file__).resolve().parent
 STATE_DIRECTORY = ROOT / ".mailbox_adapter"
@@ -242,8 +243,12 @@ async def run(args):
         return review_dispatch(args, mailbox, journal, control)
     await verify_cli_version()
     policy = RuntimePolicy(args.state_dir.absolute())
+    try:
+        alerts = RuntimeAlerts(NotificationStore(database, migrate=False))
+    except (OSError, sqlite3.Error, ValueError):
+        alerts = None
     await AdapterService(Dispatcher(mailbox, journal), control,
-                         lambda socket: RpcClient(socket, runtime_policy=policy)).run()
+                         lambda socket: RpcClient(socket, runtime_policy=policy), runtime_alerts=alerts).run()
     return {"stopped": True}
 
 

@@ -152,6 +152,8 @@ class RuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
         from contextlib import suppress
         from unittest.mock import patch
         from adapter.service import AdapterService, ServiceControl
+        from notification_store import NotificationStore
+        from runtime_notifications import RuntimeAlerts
 
         first = self.enqueue(self.link)
         later = self.enqueue(self.link, "Pending synthetic work")
@@ -186,14 +188,22 @@ class RuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
         async with unix_serve(handler, endpoint):
             endpoint.chmod(0o600)
             policy = RuntimePolicy(self.root / "adapter")
+            store = NotificationStore(self.root / "messages" / "messages.db")
+            store.set_enabled(True)
+            alerts = RuntimeAlerts(store)
+            from datetime import UTC, datetime, timedelta
+            alerts.create_subscription("runtime-fixture", "fixture", "https://example.test/fixture", "a" * 24,
+                                       expires_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                                       challenge_verified=True)
             service = AdapterService(self.dispatcher, ServiceControl(self.root / "messages"),
-                                     lambda path: RpcClient(path, runtime_policy=policy))
+                                     lambda path: RpcClient(path, runtime_policy=policy), runtime_alerts=alerts)
             with patch("adapter.service.RECONNECT_SECONDS", .05), patch("adapter.service.POLL_SECONDS", .05):
                 worker = asyncio.create_task(service.worker(self.link))
                 try:
                     await wait_for(lambda: self.journal.health() and self.journal.health()[0]["status"] == "connection_unavailable")
                     self.assertEqual(self.journal.get(first), assignment)
                     self.assertFalse(self.mailbox.get_report(first)["ready"])
+                    self.assertEqual(alerts.status()["pending"], 1)
                     self.assertEqual(self.mailbox.get_status(later)["status"], "pending")
                     self.assertEqual(self.server.sent, 1)
                     self.assertNotIn("thread/resume", self.server.socket)
@@ -209,6 +219,9 @@ class RuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.journal.get(first)["turn_id"], running)
                     await wait_for(lambda: self.mailbox.get_status(later)["status"] == "queued")
                     self.assertEqual(self.server.sent, 2)
+                    with alerts.connect() as db:
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM runtime_incidents").fetchone()[0], 0)
+                    self.assertEqual(alerts.status()["pending"], 1)
                 finally:
                     worker.cancel()
                     with suppress(asyncio.CancelledError):

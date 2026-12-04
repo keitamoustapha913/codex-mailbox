@@ -18,6 +18,9 @@ import time
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
+from notification_store import RUNTIME_EVENT
+from runtime_notifications import valid_payload
+
 
 
 MAX_EVENT_BYTES = 256 * 1024
@@ -510,7 +513,7 @@ class Webhook:
             raise ValueError("Invalid event payload.")
         if not isinstance(event["eventId"], str) or not _EVENT_ID.fullmatch(event["eventId"]):
             raise ValueError("Invalid event payload.")
-        if event["name"] != "mailbox.report_ready":
+        if event["name"] not in ("mailbox.report_ready", RUNTIME_EVENT):
             raise ValueError("Invalid event payload.")
         if not isinstance(event["timestamp"], str):
             raise ValueError("Invalid event payload.")
@@ -522,6 +525,11 @@ class Webhook:
         if parsed.utcoffset() is None:
             raise ValueError("Invalid event payload.")
         data = event["data"]
+        if event["name"] == RUNTIME_EVENT:
+            if (event["cursor"] is not None or not valid_payload(data)
+                    or event["eventId"] != "runtime_" + data["incident_id"]):
+                raise ValueError("Invalid runtime event payload.")
+            return None
         if (not isinstance(data, dict) or set(data) != {"task_id", "session_id", "status"}
                 or not isinstance(data["task_id"], str) or not _ID.fullmatch(data["task_id"])
                 or not isinstance(data["session_id"], str) or not _ID.fullmatch(data["session_id"])

@@ -51,10 +51,11 @@ from mailbox_oauth import (
 from mailbox_store import STATE_DIRECTORY as MESSAGE_STATE_DIRECTORY, Mailbox, mailbox_database
 from mailbox_session_metadata import ADAPTER_STATE_DIRECTORY, read_bindings
 from deployment_acceptance import Acceptance, AcceptanceError
-from deployment_observations import MARKER, runtime as deployment_runtime
+from deployment_observations import MARKER, release_registry, runtime as deployment_runtime
 from deployment_echo import reserved_echo
 from mailbox_tools import DEPLOYMENT_TOOL, register_tools
-from notification_store import NotificationStore
+from notification_store import NotificationStore, RUNTIME_EVENT
+from runtime_notifications import RuntimeAlerts
 from notification_webhook import Webhook
 from notification_rpc import EventsRPC, EventError
 from notification_delivery import NotificationDispatcher
@@ -316,7 +317,7 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
               *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
               notification_store: NotificationStore | None = None, events_rpc: EventsRPC | None = None,
               profile: str = "legacy", acceptance: Acceptance | None = None, revision: str | None = None,
-              runtime=None, events_catalog=None):
+              runtime=None, events_catalog=None, event_definitions=None):
     origin = https_origin(origin)
     if profile not in {"legacy", "tools", "events"}:
         raise ValueError("Unknown mailbox profile")
@@ -332,6 +333,12 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
         raise ValueError("OAuth credentials and mailbox messages require separate databases.")
     mailbox = Mailbox(mailbox_db)
     notification_store = notification_store or NotificationStore(mailbox_db)
+    runtime_alerts = None
+    if dedicated:
+        try:
+            runtime_alerts = RuntimeAlerts(notification_store)
+        except (OSError, sqlite3.Error, ValueError):
+            logging.getLogger("uvicorn.error").warning("Runtime qualification alerts unavailable.")
 
     def enabled() -> bool:
         try:
@@ -342,6 +349,8 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
     def cancel_event_family(principal: str) -> None:
         try:
             notification_store.cancel_principal(principal)
+            if runtime_alerts is not None:
+                runtime_alerts.cancel_principal(principal)
         except Exception:
             # Revocation remains committed; dispatch rechecks grant liveness.
             return
@@ -360,7 +369,8 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
     if not dedicated:
         register_tools(mcp, mailbox, SCOPE, adapter_db,
                        acceptance=acceptance if profile == "tools" else None,
-                       revision=revision, family=current_tools_family.get, runtime=runtime, events_catalog=events_catalog)
+                       revision=revision, family=current_tools_family.get, runtime=runtime,
+                       events_catalog=events_catalog, event_definitions=event_definitions)
     webhook = Webhook({"connectors.api.openai.com"})
     eligible_sessions = lambda _principal: _eligible_linked_sessions(mailbox, adapter_db)
 
@@ -386,6 +396,11 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
         require_explicit_all=dedicated,
     )
 
+    runtime_rpc = EventsRPC(runtime_alerts, webhook, provider, runtime_only=True) if runtime_alerts is not None else None
+
+    def event_rpc(arguments):
+        return runtime_rpc if runtime_rpc is not None and arguments.get("name") == RUNTIME_EVENT else events_rpc
+
     class EventParams(types.RequestParams):
         model_config = {"extra": "allow"}
 
@@ -396,7 +411,10 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
         if not enabled():
             raise MCPError(code=-32601, message="Method not found")
         try:
-            return await events_rpc.list_events(current_principal.get() or "", event_params(params))
+            listed = await events_rpc.list_events(current_principal.get() or "", event_params(params))
+            if runtime_rpc is not None:
+                listed["events"].append(runtime_rpc.definition())
+            return listed
         except EventError as error:
             raise MCPError(code=error.code, message=error.message, data=error.data) from None
 
@@ -404,7 +422,8 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
         if not enabled():
             raise MCPError(code=-32601, message="Method not found")
         try:
-            return await events_rpc.subscribe(current_principal.get() or "", event_params(params))
+            arguments = event_params(params)
+            return await event_rpc(arguments).subscribe(current_principal.get() or "", arguments)
         except EventError as error:
             raise MCPError(code=error.code, message=error.message, data=error.data) from None
 
@@ -412,7 +431,8 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
         if not enabled():
             raise MCPError(code=-32601, message="Method not found")
         try:
-            return await events_rpc.unsubscribe(current_principal.get() or "", event_params(params))
+            arguments = event_params(params)
+            return await event_rpc(arguments).unsubscribe(current_principal.get() or "", arguments)
         except EventError as error:
             raise MCPError(code=error.code, message=error.message, data=error.data) from None
 
@@ -597,13 +617,18 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[BIND, urlsplit(origin).hostname])
     app.state.notification_store = notification_store
     app.state.events_rpc = events_rpc
+    app.state.runtime_alerts = runtime_alerts
+    app.state.runtime_events_rpc = runtime_rpc
     app.state.notification_webhook = webhook
+    app.state.mcp_server = mcp
     if profile == "tools":
         return app, provider
     dispatcher = NotificationDispatcher(notification_store, provider, webhook,
                                         eligible_sessions=eligible_sessions)
+    if runtime_alerts is not None:
+        dispatcher.companion = NotificationDispatcher(runtime_alerts, provider, webhook,
+                                                      eligible_sessions=eligible_sessions)
     app.state.notification_dispatcher = dispatcher
-    app.state.mcp_server = mcp
     underlying_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
@@ -623,7 +648,7 @@ def build_app(origin: str, database: Path, metadata_loader: MetadataLoader = loa
 def build_production_app(origin: str, database: Path, metadata_loader: MetadataLoader = load_chatgpt_metadata,
                          *, mailbox_db: Path | None = None, adapter_db: Path | None = None,
                          acceptance: Acceptance | None = None, revision: str | None = None,
-                         runtime=None, dispatcher_pulse=None):
+                         runtime=None, dispatcher_pulse=None, registry_reporter=None):
     """Route two exact resources and issuers on one listener, with one dispatcher."""
     if mailbox_db is None:
         mailbox_db = database.with_name("messages.db")
@@ -635,9 +660,26 @@ def build_production_app(origin: str, database: Path, metadata_loader: MetadataL
             raise AcceptanceError()
         return await handler.handler(None, types.PaginatedRequestParams())
 
+    async def event_definitions():
+        if events is None:
+            raise AcceptanceError()
+        handler = events.state.mcp_server.get_request_handler("events/list")
+        if handler is None:
+            raise AcceptanceError()
+        try:
+            catalog = await handler.handler(None, types.RequestParams())
+        except MCPError:
+            raise AcceptanceError() from None
+        if not isinstance(catalog, dict) or set(catalog) != {"events", "nextCursor"} or catalog["nextCursor"] is not None:
+            raise AcceptanceError()
+        definitions = catalog["events"]
+        if not isinstance(definitions, list) or not all(isinstance(item, dict) and "name" in item for item in definitions):
+            raise AcceptanceError()
+        return definitions
+
     tools, _ = build_app(origin, database, metadata_loader, mailbox_db=mailbox_db,
                          adapter_db=adapter_db, profile="tools", acceptance=acceptance, revision=revision,
-                         runtime=runtime, events_catalog=events_catalog)
+                         runtime=runtime, events_catalog=events_catalog, event_definitions=event_definitions)
     events_database = database.with_name(EVENTS_DATABASE)
     try:
         tools.state.notification_store.retire_legacy_subscriptions(EVENTS_PRINCIPAL_PREFIX)
@@ -646,7 +688,23 @@ def build_production_app(origin: str, database: Path, metadata_loader: MetadataL
         events, provider = build_app(origin, events_database, metadata_loader, mailbox_db=mailbox_db,
                                      adapter_db=adapter_db, profile="events",
                                      notification_store=tools.state.notification_store)
-        events.state.notification_dispatcher.pulse = dispatcher_pulse
+        async def attest_registry():
+            if dispatcher_pulse is not None:
+                dispatcher_pulse()
+            if registry_reporter is None or acceptance is None or runtime is None:
+                return
+            cutover = acceptance.registry_observation_target(revision)
+            identity = runtime()
+            if cutover is None or identity is None:
+                return
+            handler = tools.state.mcp_server.get_request_handler("tools/list")
+            listed = await handler.handler(None, types.PaginatedRequestParams())
+            catalog = release_registry(listed, await events_catalog(), await event_definitions())
+            if identity == runtime() and cutover == acceptance.registry_observation_target(revision):
+                registry_reporter({"cutover": cutover, "revision": revision, "runtime": identity,
+                                   "at": time.time(), "registry": catalog})
+
+        events.state.notification_dispatcher.pulse = attest_registry
     except (OSError, sqlite3.Error, ValueError):
         logging.getLogger("uvicorn.error").warning("Dedicated Events resource unavailable. Check its private OAuth database.")
         events, provider = None, None
@@ -738,11 +796,16 @@ def main() -> None:
                     write_atomic(runtime_dir / "dispatcher-health.json",
                                  json.dumps({"http": identity["mailbox"], "at": time.time()}) + "\n", 0o600)
 
+            def registry_reporter(observation):
+                from mailbox_manager import write_atomic
+
+                write_atomic(runtime_dir / "registry-health.json", json.dumps(observation) + "\n", 0o600)
+
             app, _, _ = build_production_app(
                 origin, database, mailbox_db=mailbox_database(args.mailbox_state_dir),
                 adapter_db=args.adapter_state_dir / "adapter.db",
                 acceptance=Acceptance(database.with_name(Acceptance.filename)), revision=revision,
-                runtime=runtime, dispatcher_pulse=dispatcher_pulse,
+                runtime=runtime, dispatcher_pulse=dispatcher_pulse, registry_reporter=registry_reporter,
             )
         else:
             messages_db = mailbox_database(args.mailbox_state_dir)

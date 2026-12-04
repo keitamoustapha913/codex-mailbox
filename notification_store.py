@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 
 EVENT_NAME = "mailbox.report_ready"
+RUNTIME_EVENT = "mailbox.runtime_qualification_required"
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 MAX_SUBSCRIPTION_SECONDS = 30 * 24 * 60 * 60
 MAX_ACTIVE_SUBSCRIPTIONS = 500
@@ -46,8 +47,10 @@ def parse_timestamp(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def ensure_schema(db: sqlite3.Connection) -> None:
-    """Apply additive notification migrations; older mailbox binaries ignore these tables."""
+def ensure_schema(db: sqlite3.Connection, event_name=EVENT_NAME) -> None:
+    """Apply additive notification migrations."""
+    if event_name not in (EVENT_NAME, RUNTIME_EVENT):
+        raise ValueError("Unsupported notification ledger.")
     db.execute("""CREATE TABLE IF NOT EXISTS notification_settings (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
@@ -81,11 +84,11 @@ def ensure_schema(db: sqlite3.Connection) -> None:
         updated_at TEXT NOT NULL
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS notification_subscriptions_principal ON notification_subscriptions(principal, active, expires_at)")
-    db.execute("""CREATE TABLE IF NOT EXISTS notification_events (
+    db.execute(f"""CREATE TABLE IF NOT EXISTS notification_events (
         event_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL UNIQUE,
         session_id TEXT NOT NULL,
-        event_name TEXT NOT NULL CHECK (event_name = 'mailbox.report_ready'),
+        event_name TEXT NOT NULL CHECK (event_name = '{event_name}'),
         event_time TEXT NOT NULL,
         created_epoch INTEGER NOT NULL,
         payload_json TEXT NOT NULL
@@ -125,6 +128,8 @@ def ensure_schema(db: sqlite3.Connection) -> None:
 class NotificationStore:
     """Transactional notification state layered into the existing mailbox database."""
 
+    event_name = EVENT_NAME
+
     def __init__(self, database: Path, *, max_outbox: int = 1000, retention_seconds: int = 7 * 24 * 60 * 60,
                  migrate: bool = True):
         if not isinstance(max_outbox, int) or not 1 <= max_outbox <= 100_000:
@@ -140,7 +145,7 @@ class NotificationStore:
             if migrate:
                 with self.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
-                    ensure_schema(db)
+                    ensure_schema(db, self.event_name)
                     db.execute("UPDATE notification_settings SET queue_limit = ?, retention_seconds = ? WHERE singleton = 1",
                                (max_outbox, retention_seconds))
 
@@ -182,11 +187,10 @@ class NotificationStore:
             raise ValueError(f"{field} must be a 32-character lowercase hexadecimal ID.")
         return value
 
-    @staticmethod
-    def _safe_subscription(row: sqlite3.Row, now: str) -> dict:
+    def _safe_subscription(self, row: sqlite3.Row, now: str) -> dict:
         return {
             "subscription_id": row["subscription_id"],
-            "event_name": EVENT_NAME,
+            "event_name": self.event_name,
             "session_filter": row["session_filter"],
             "task_filter": row["task_filter"],
             "expires_at": row["expires_at"],
@@ -396,15 +400,18 @@ class NotificationStore:
         if not isinstance(delivery_id, int) or not isinstance(lease_token, str) or type(epoch) is not int:
             return False
         now = now_timestamp()
+        linked = self.event_name == EVENT_NAME
+        session_join = "JOIN sessions m ON m.session_id = e.session_id" if linked else ""
+        registered = "AND m.registered = 1" if linked else ""
         with self.connect() as db:
-            row = db.execute("""SELECT 1 FROM notification_deliveries d
+            row = db.execute(f"""SELECT 1 FROM notification_deliveries d
                 JOIN notification_subscriptions s USING (subscription_id)
                 JOIN notification_events e USING (event_id)
-                JOIN sessions m ON m.session_id = e.session_id
+                {session_join}
                 JOIN notification_settings n ON n.singleton = 1
                 WHERE d.delivery_id = ? AND d.state = 'leased' AND d.lease_token = ?
                   AND d.epoch = ? AND d.lease_until > ? AND d.expires_at > ?
-                  AND s.active = 1 AND s.expires_at > ? AND m.registered = 1
+                  AND s.active = 1 AND s.expires_at > ? {registered}
                   AND n.enabled = 1 AND n.epoch = ?""",
                 (delivery_id, lease_token, epoch, now, now, now, epoch)).fetchone()
         return row is not None

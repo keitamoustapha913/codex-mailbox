@@ -9,6 +9,7 @@ import re
 import time
 
 from notification_store import parse_timestamp
+from runtime_notifications import valid_payload
 from notification_webhook import CallbackError
 
 
@@ -52,6 +53,8 @@ class NotificationDispatcher:
         self.clock = clock
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self.pulse = None
+        self.companion = None
+        self.event_name = getattr(type(store), "event_name", EVENT_NAME)
         self._stop_event: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._last = {"attempted": 0, "delivered": 0, "retrying": 0, "failed": 0}
@@ -89,8 +92,15 @@ class NotificationDispatcher:
         while not stop_event.is_set():
             try:
                 await self.dispatch_once()
+                if self.companion is not None:
+                    try:
+                        await self.companion.dispatch_once()
+                    except Exception:
+                        self.companion._last = {"attempted": 0, "delivered": 0, "retrying": 0, "failed": 1}
                 if self.pulse is not None:
-                    self.pulse()
+                    pulse = self.pulse()
+                    if inspect.isawaitable(pulse):
+                        await pulse
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -177,7 +187,7 @@ class NotificationDispatcher:
         if not isinstance(data, dict):
             return False
         session_id = data.get("session_id")
-        if session_id not in await self._sessions(principal):
+        if self.event_name == EVENT_NAME and session_id not in await self._sessions(principal):
             return False
         try:
             subscription = self.store.get_subscription_internal(row["subscription_id"])
@@ -236,16 +246,17 @@ class NotificationDispatcher:
 
     async def _dispatch_one(self, row: dict, expected_epoch: int) -> dict[str, int]:
         async with self._semaphore:
-            if row.get("event_name") != EVENT_NAME or row.get("epoch") != expected_epoch:
+            if row.get("event_name") != self.event_name or row.get("epoch") != expected_epoch:
                 await self._mark_terminal(row, "other")
                 return {"attempted": 0, "delivered": 0, "retrying": 0, "failed": 0}
             try:
                 data = json.loads(row["payload_json"])
-                if (not isinstance(data, dict) or set(data) != {"task_id", "session_id", "status"}
-                        or data.get("status") != "completed"):
+                valid = (isinstance(data, dict) and set(data) == {"task_id", "session_id", "status"}
+                         and data["status"] == "completed") if self.event_name == EVENT_NAME else valid_payload(data)
+                if not valid:
                     return await self._retry(row, "other", permanent=True)
                 event_time = parse_timestamp(row["event_time"]).isoformat(timespec="seconds").replace("+00:00", "Z")
-                payload = {"eventId": row["event_id"], "name": EVENT_NAME, "timestamp": event_time,
+                payload = {"eventId": row["event_id"], "name": self.event_name, "timestamp": event_time,
                            "data": data, "cursor": None}
                 try:
                     expires_at = parse_timestamp(row["expires_at"])

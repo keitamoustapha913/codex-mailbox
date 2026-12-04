@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from deployment_acceptance import AcceptanceError
 from deployment_echo import exchange as deployment_echo, parse as parse_deployment_echo, reserved_echo
-from deployment_observations import MARKER, registry_evidence
+from deployment_observations import MARKER, registry_evidence, release_registry
 from mailbox_store import (
     DEFAULT_TASK_LIMIT, MAX_REQUEST_ID_BYTES, MAX_TASK_LIMIT, Mailbox, MailboxError, RequestIdConflict,
 )
@@ -174,7 +174,7 @@ async def submit_tool(mailbox: Mailbox, args: dict) -> types.CallToolResult:
 
 
 def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Path | None = None,
-                   *, acceptance=None, revision=None, family=None, runtime=None, events_catalog=None) -> None:
+                   *, acceptance=None, revision=None, family=None, runtime=None, events_catalog=None, event_definitions=None) -> None:
     # Keep `scope` in the signature for compatibility with callers; the stable catalog's
     # security metadata uses the single mailbox tools scope.
     tools = [tool.model_copy(update={"meta": {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]}})
@@ -203,18 +203,23 @@ def register_tools(server: Server, mailbox: Mailbox, scope: str, adapter_db: Pat
                         raise ToolFailure("Deployment acceptance unavailable or invalid.")
                     try:
                         request = parse_deployment_echo(message)
-                        attested = None
-                        if request["op"] == "probe":
-                            if events_catalog is None:
-                                raise AcceptanceError()
+                        attested = catalog = None
+                        pinned = await run_in_threadpool(
+                            acceptance.uses_release_registry, revision, request["cutover"])
+                        if request["op"] == "probe" or pinned:
                             tool_handler = server.get_request_handler("tools/list")
-                            if tool_handler is None:
+                            if events_catalog is None or tool_handler is None:
                                 raise AcceptanceError()
-                            attested = registry_evidence(await tool_handler.handler(_context, types.PaginatedRequestParams()),
-                                                         await events_catalog())
+                            listed = await tool_handler.handler(_context, types.PaginatedRequestParams())
+                            event_tools = await events_catalog()
+                            attested = registry_evidence(listed, event_tools)
+                            if pinned:
+                                if event_definitions is None:
+                                    raise AcceptanceError()
+                                catalog = release_registry(listed, event_tools, await event_definitions())
                         result = await run_in_threadpool(
                             deployment_echo, message, acceptance, revision, eligible,
-                            mailbox, runtime, attested)
+                            mailbox, runtime, attested, catalog)
                     except (AcceptanceError, MailboxError, OSError, sqlite3.Error):
                         raise ToolFailure("Deployment acceptance unavailable or invalid.") from None
                 else:

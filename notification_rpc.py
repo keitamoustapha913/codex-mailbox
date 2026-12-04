@@ -19,6 +19,9 @@ _ID = re.compile(r"[0-9a-f]{32}\Z")
 _MISSING = object()
 
 
+from runtime_notifications import DEFINITION as RUNTIME_DEFINITION
+
+
 class EventError(Exception):
     """Protocol-safe error suitable for conversion to an MCP JSON-RPC error."""
 
@@ -49,8 +52,10 @@ class EventsRPC:
 
     def __init__(self, store, webhook, oauth, *, authorize_subscription=None,
                  eligible_sessions: Callable[[str], Any] | None = None, clock=time.time,
-                 require_explicit_all: bool = False):
+                 require_explicit_all: bool = False, runtime_only=False):
         self.store = store
+        self.runtime_only = runtime_only
+        self.event_name = RUNTIME_DEFINITION["name"] if runtime_only else EVENT_NAME
         self.webhook = webhook
         self.oauth = oauth
         self.authorize_subscription = authorize_subscription
@@ -137,6 +142,11 @@ class EventsRPC:
             raise EventError(-32602, "Invalid event list request.")
         if params and params.get("cursor") is not None:
             raise EventError(-32602, "Event history is not available.")
+        return {"events": [self.definition()], "nextCursor": None}
+
+    def definition(self):
+        if self.runtime_only:
+            return RUNTIME_DEFINITION
         definition = self._definition()
         if self.require_explicit_all:
             schema = definition["inputSchema"]
@@ -149,9 +159,13 @@ class EventsRPC:
                 {"required": ["task_id"], "not": {"required": ["all_sessions"]}},
                 {"required": ["all_sessions"], "maxProperties": 1},
             ]
-        return {"events": [definition], "nextCursor": None}
+        return definition
 
     def _filters(self, arguments: Any) -> tuple[str | None, str | None]:
+        if self.runtime_only:
+            if isinstance(arguments, dict) and set(arguments) == {"runtime_alerts"} and arguments["runtime_alerts"] is True:
+                return None, None
+            raise EventError(-32602, "Explicitly request runtime alerts without task or session filters.")
         if self.require_explicit_all:
             if isinstance(arguments, dict) and set(arguments) == {"all_sessions"} and arguments["all_sessions"] is True:
                 return None, None
@@ -190,10 +204,9 @@ class EventsRPC:
         finally:
             self._pending_challenges -= 1
 
-    @staticmethod
-    def _subscription_id(principal: str, session_id: str | None, task_id: str | None,
+    def _subscription_id(self, principal: str, session_id: str | None, task_id: str | None,
                          callback_url: str) -> str:
-        identity = _canonical({"principal": principal, "event": EVENT_NAME, "session_id": session_id,
+        identity = _canonical({"principal": principal, "event": self.event_name, "session_id": session_id,
                                "task_id": task_id, "callback_url": callback_url})
         return "sub_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
@@ -226,13 +239,13 @@ class EventsRPC:
         allowed = {"name", "arguments", "delivery", "cursor", "ttlMs"}
         if not isinstance(params, dict) or set(params) - allowed:
             raise EventError(-32602, "Invalid subscription request.")
-        if params.get("name") != EVENT_NAME:
+        if params.get("name") != self.event_name:
             raise EventError(-32602, "Unknown event name.")
         if params.get("cursor") is not None:
             raise EventError(-32602, "Event history is not available.")
         session_filter, task_filter = self._filters(params.get("arguments", _MISSING))
-        eligible = await self._sessions(principal)
-        if not eligible or (session_filter is not None and session_filter not in eligible):
+        eligible = await self._sessions(principal) if not self.runtime_only else set()
+        if not self.runtime_only and (not eligible or (session_filter is not None and session_filter not in eligible)):
             raise EventError(-32602, "Event filter does not identify an explicitly linked session.")
         if not await self._authorize_filter(principal, session_filter, task_filter):
             raise EventError(-32602, "Event filter does not identify an eligible linked task.")
@@ -315,7 +328,7 @@ class EventsRPC:
             raise EventError(-32001, "A current owner Events grant is required.")
         if not isinstance(params, dict) or set(params) - {"name", "arguments", "delivery"}:
             raise EventError(-32602, "Invalid unsubscribe request.")
-        if params.get("name") != EVENT_NAME:
+        if params.get("name") != self.event_name:
             return {}
         session_filter, task_filter = self._filters(params.get("arguments", _MISSING))
         delivery = params.get("delivery")

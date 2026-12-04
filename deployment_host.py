@@ -35,6 +35,7 @@ FILES = {
     "tools": ".mailbox_oauth/mailbox.db",
     "events": ".mailbox_oauth/mailbox-events.db",
 }
+RUNTIME_LEDGER = ".mailbox_messages/runtime-events.db"
 SERVICES = ("mailbox", "adapter")
 WORK = "'completed','failed','interrupted'"
 BRANCHES = {
@@ -160,6 +161,11 @@ class HostMaintenance:
             delivered = db.execute("""SELECT 1 FROM notification_events AS e JOIN notification_deliveries AS d
                                      USING(event_id) WHERE e.task_id=? AND d.subscription_id=?
                                      AND d.state='delivered' LIMIT 1""", (self.plan["task"], sid)).fetchone()
+        optional = self.root / RUNTIME_LEDGER
+        if os.path.lexists(optional):
+            with read_db(optional) as db:
+                quiet = quiet and db.execute("""SELECT 1 FROM notification_deliveries
+                    WHERE state IN ('pending','retrying','leased') AND expires_at>? LIMIT 1""", (stamp(),)).fetchone() is None
         return [sid, principal, epoch], quiet, bool(delivered)
 
     def correlated_report(self, m, j, task, expected=None):
@@ -248,9 +254,15 @@ class HostMaintenance:
                 "protected_identity_changed")
         return sockets
 
+    def database_paths(self):
+        paths = {name: self.root / file for name, file in FILES.items()}
+        if os.path.lexists(self.root / RUNTIME_LEDGER):
+            paths["runtime-events"] = self.root / RUNTIME_LEDGER
+        return paths
+
     def integrity(self):
-        for name in FILES:
-            with self.db(name) as db:
+        for path in self.database_paths().values():
+            with read_db(path) as db:
                 require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "database_integrity")
 
     def ready(self):
@@ -292,9 +304,10 @@ class HostMaintenance:
     def backup(self):
         folder = self.path("backups")
         folder.mkdir(mode=0o700)
-        for name in FILES:
+        databases = self.database_paths()
+        for name, live in databases.items():
             path = folder / (name + ".db")
-            with self.db(name) as source, closing(sqlite3.connect(path)) as copy:
+            with read_db(live) as source, closing(sqlite3.connect(path)) as copy:
                 source.backup(copy)
                 require(copy.execute("PRAGMA quick_check").fetchall() == [("ok",)], "backup_integrity")
             private(path)
@@ -307,7 +320,7 @@ class HostMaintenance:
             os.close(fd)
         if not self.fixture:
             self.write("recovery-receipts.json", recovery_receipts(Path.home()))
-        self.write("backup-complete.json", {"at": stamp(), "databases": sorted(FILES)})
+        self.write("backup-complete.json", {"at": stamp(), "databases": sorted(databases)})
 
     def install(self):
         self.revisions()
@@ -417,6 +430,7 @@ class HostMaintenance:
         identity = self.acceptance_runtime()
         require(identity is not None and self.protected() >= len(LINKS), "adapter_sockets")
         self.runtime_health(identity, target=target)
+        self.registry_health(identity, target=target)
         self.integrity()
         require(self.families() == self.plan["families"] and self.ledger()[0] == self.saved("host.json")["ledger"],
                 "grant_or_subscription_drift")
@@ -431,7 +445,28 @@ class HostMaintenance:
                     "rollback_checkout_ambiguous")
         require(identity == self.acceptance_runtime(), "runtime_replaced")
         self.runtime_health(identity, target=target)
+        self.registry_health(identity, target=target)
         return identity
+
+    def registry_health(self, identity, *, target):
+        manifest = self.plan.get("registry_manifest")
+        if not target or manifest is None:
+            return
+        try:
+            path = self.runtime / "registry-health.json"
+            private(path)
+            require(path.stat().st_size <= 8192, "oversized_registry_observation")
+            proof = json.loads(path.read_text())
+            at = proof["at"]
+            now = time.time()
+            ready = (set(proof) == {"revision", "cutover", "runtime", "at", "registry"}
+                     and proof["revision"] == self.plan["target"] and proof["cutover"] == self.plan["cutover"]
+                     and proof["runtime"] == identity and type(at) in (float, int)
+                     and identity["mailbox"][3] <= at <= now and now - at <= HEALTH_MAX_AGE)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            ready = False
+        require(ready, "registry_observation_unavailable")
+        require(proof["registry"] == manifest["registry"], "runtime_registry_mismatch")
 
     def runtime_health(self, identity, *, target):
         with self.db("journal") as db:
@@ -477,6 +512,15 @@ class HostMaintenance:
                 private(backup)
                 live.execute("ATTACH DATABASE ? AS backup", (backup.as_uri() + "?mode=ro",))
                 require(grant_history(live, time.time()), "grant_history_drift")
+        if "runtime-events" in self.saved("backup-complete.json")["databases"]:
+            backup = self.path("backups") / "runtime-events.db"
+            private(backup)
+            with read_db(self.root / RUNTIME_LEDGER) as live:
+                live.execute("ATTACH DATABASE ? AS backup", (backup.as_uri() + "?mode=ro",))
+                now = datetime.now(timezone.utc)
+                retention = live.execute("SELECT retention_seconds FROM backup.notification_settings").fetchone()[0]
+                cutoff = (now - timedelta(seconds=retention)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                require(notification_history(live, stamp(), cutoff), "runtime_notification_history_drift")
         current = recovery_receipts(Path.home())
         require(all(current.get(name) == digest for name, digest in self.saved("recovery-receipts.json").items()),
                 "recovery_receipt_drift")
@@ -490,7 +534,8 @@ class HostMaintenance:
             try:
                 return self.verify(target=target)
             except MaintenanceError as error:
-                if str(error) not in {"adapter_link_health", "adapter_sockets", "dispatcher_health"} or time.monotonic() >= until:
+                if str(error) not in {"adapter_link_health", "adapter_sockets", "dispatcher_health",
+                                      "registry_observation_unavailable"} or time.monotonic() >= until:
                     raise
                 # Existing workers reconnect without changing the link or
                 # resuming an existing client merely to verify it.

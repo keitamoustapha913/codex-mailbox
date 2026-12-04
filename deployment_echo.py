@@ -5,7 +5,6 @@ import json
 import re
 
 from deployment_acceptance import AcceptanceError, PROBE_SESSION, probe_request_id
-from deployment_observations import expected_registry
 from mailbox_store import MailboxError
 
 
@@ -48,15 +47,15 @@ def parse(message):
     return request
 
 
-def exchange(message, acceptance, revision, family, mailbox, runtime, registry):
+def exchange(message, acceptance, revision, family, mailbox, runtime, registry, release_registry=None):
     request = parse(message)
     if request["revision"] != revision or acceptance is None:
         raise AcceptanceError()
     cutover = request["cutover"]
 
+    selected_registry = registry if release_registry is None else release_registry
+
     def probe():
-        if registry != expected_registry():
-            raise AcceptanceError()
         absent = hashlib.sha256(("absent-session:" + cutover).encode()).hexdigest()[:32]
         for operation, argument in ((mailbox.list_tasks, 1), (mailbox.find_task, probe_request_id(cutover))):
             try:
@@ -72,14 +71,16 @@ def exchange(message, acceptance, revision, family, mailbox, runtime, registry):
         if (len(rows) != 1 or rows[0]["session_id"] != PROBE_SESSION
                 or lookup != {"found": False, "task": None}):
             raise AcceptanceError()
-        return {"registry": registry, "absent_session": {"list_tasks": True, "find_task": True},
+        return {"registry": selected_registry, "absent_session": {"list_tasks": True, "find_task": True},
                 "list_count": len(rows), "find_found": lookup["found"]}
 
     if request["op"] == "ack":
-        result = acceptance.exchange(revision, family, request["challenge"], cutover, echo=True, runtime=runtime)
+        result = acceptance.exchange(revision, family, request["challenge"], cutover, echo=True, runtime=runtime,
+                                     live_registry=release_registry)
     else:
-        response = acceptance.exchange(revision, family, cutover=cutover, echo=True, probe=probe, runtime=runtime)
+        response = acceptance.exchange(revision, family, cutover=cutover, echo=True, probe=probe, runtime=runtime,
+                                       live_registry=release_registry)
         result = {**response, "checks": {"session_id": PROBE_SESSION, "list_count": 1, "find_found": False,
-                                          "registry": registry,
+                                          "registry": selected_registry,
                                           "absent_session": {"list_tasks": True, "find_task": True}}}
     return json.dumps({"protocol": "codex-mailbox/deployment:v1", **result}, separators=(",", ":"), sort_keys=True)

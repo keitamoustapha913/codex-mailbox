@@ -59,6 +59,7 @@ class FixtureHost(HostMaintenance):
         self.fail_restore = False
         self.crash = False
         self.base_pid = None
+        self.enforce_registry = False
 
     def revisions(self):
         self.assert_base()
@@ -96,7 +97,10 @@ class FixtureHost(HostMaintenance):
         assert all(self.checks.probe(name) == "ready" for name in SERVICES)
         with self.db("messages") as db:
             assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
-        return self.acceptance_runtime()
+        identity = self.acceptance_runtime()
+        if self.enforce_registry:
+            self.registry_health(identity, target=target)
+        return identity
 
 
 def wait_for(predicate):
@@ -175,23 +179,52 @@ class HostTests(unittest.TestCase):
                 registry.stop(name)
 
     def test_contract_wire_ack_after_actual_isolated_host_install(self):
+        self.exercise_wire_contract()
+
+    def test_pinned_release_wire_ack_after_actual_isolated_host_install(self):
+        self.exercise_wire_contract(pinned=True)
+
+    def test_pinned_manifest_drift_after_ack_rolls_back(self):
+        self.exercise_wire_contract(pinned=True, tamper=True)
+
+    def exercise_wire_contract(self, *, pinned=False, tamper=False):
         import json
         from datetime import UTC, datetime
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, patch
         from starlette.testclient import TestClient
         from adapter.journal import Journal
         from deployment_echo import PREFIX
         from deployment_acceptance import PROBE_SESSION
-        from deployment_observations import LINKS, MARKER
+        from deployment_observations import LINKS, MARKER, REGISTRY_CONTRACT, BASE_TOOLS_DIGEST, release_registry
+        from mailbox_tools import TOOLS, DEPLOYMENT_DESCRIPTOR, register_tools
+        from notification_rpc import EventsRPC
+        from runtime_notifications import DEFINITION
+        from mcp import types
         from mailbox_oauth import MailboxOAuth, SCOPE
         from mailbox_store import Mailbox
         from oauth_server import build_production_app
         from test_dedicated_events import DedicatedEventsTests, ORIGIN, metadata
 
+        synthetic = types.Tool(name="synthetic_reviewed_fixture", description="Isolated test only.",
+                               inputSchema={"type": "object", "additionalProperties": False})
+        actual = [*TOOLS, DEPLOYMENT_DESCRIPTOR, synthetic]
+        no_event_tools = types.ListToolsResult(tools=[])
+        definitions = [EventsRPC(None, None, None, require_explicit_all=True).definition(), DEFINITION]
+        expected = release_registry(types.ListToolsResult(tools=actual), no_event_tools, definitions)
+        self.assertEqual(expected["base_tools_sha256"], BASE_TOOLS_DIGEST)
+        manifest = {"contract": REGISTRY_CONTRACT, "revision": self.target, "registry": expected} if pinned else None
+        def register(server, *args, **kwargs):
+            register_tools(server, *args, **kwargs)
+            async def fixture(_context, _params):
+                return types.ListToolsResult(tools=actual)
+            if pinned:
+                server.add_request_handler("tools/list", types.PaginatedRequestParams, fixture)
+
         self.state = Acceptance(self.host.directory / "echo-contract.db")
-        self.state.create(self.target, self.cutover, self.family, allow_echo=True)
+        self.state.create(self.target, self.cutover, self.family, allow_echo=True, manifest=manifest)
         guard = Guard(self.state, self.host, self.target, wait_until=time.time() + 60,
-                      cutover_seconds=60, recovery_seconds=60, echo_required=True, cutover=self.cutover)
+                      cutover_seconds=60, recovery_seconds=60, echo_required=True, cutover=self.cutover,
+                      registry_manifest=manifest)
         self.assertEqual(guard.step(), "remote")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
         self.assertEqual(self.host.registry.metadata("shared")["pid"], self.host.base_pid)
@@ -210,15 +243,30 @@ class HostTests(unittest.TestCase):
             health = datetime.now(UTC).isoformat()
             db.executemany("INSERT INTO health VALUES (?,'connected',?)", [(sid, health) for sid in LINKS])
 
-        app, events, _ = build_production_app(ORIGIN, oauth_db, metadata, mailbox_db=messages,
-                                              adapter_db=adapter, acceptance=self.state, revision=self.target,
-                                              runtime=self.host.acceptance_runtime)
+        def report_registry(value):
+            self.host.write("wire-catalog.json", value)
+            from mailbox_manager import write_atomic
+            write_atomic(self.host.runtime / "registry-health.json", json.dumps(value), 0o600)
+
+        with patch("oauth_server.register_tools", side_effect=register):
+            app, events, _ = build_production_app(ORIGIN, oauth_db, metadata, mailbox_db=messages,
+                                                  adapter_db=adapter, acceptance=self.state, revision=self.target,
+                                                  runtime=self.host.acceptance_runtime,
+                                                  registry_reporter=report_registry if pinned else None)
+        if pinned:
+            events.state.notification_store.set_enabled(True)
         events.state.notification_dispatcher.start = AsyncMock()
         oauth = MailboxOAuth(oauth_db, ORIGIN + "/mcp", metadata)
         now = int(time.time())
         with oauth.connect() as db:
             token = oauth.issue(db, [SCOPE], self.family, now, now + 900).access_token
         self.client = self.enterContext(TestClient(app, base_url=ORIGIN))
+        if pinned:
+            self.host.plan["registry_manifest"] = manifest
+            self.host.plan["cutover"] = self.cutover
+            self.client.portal.call(events.state.notification_dispatcher.pulse)
+            self.host.registry_health(self.host.acceptance_runtime(), target=True)
+            self.host.enforce_registry = True
 
         def call(name, args):
             reply = DedicatedEventsTests.rpc(self, "/mcp", "tools/call", {"name": name, "arguments": args}, token=token)
@@ -229,13 +277,40 @@ class HostTests(unittest.TestCase):
         self.assertEqual(call("echo", {"message": MARKER + self.cutover})["structuredContent"]["result"],
                          "Message received locally: " + MARKER + self.cutover)
         prompt = {"op": "probe", "revision": self.target, "cutover": self.cutover}
+        if pinned:
+            message = {"message": PREFIX + json.dumps(prompt)}
+            mutations = [
+                [*actual, types.Tool(name="unapproved", inputSchema={"type": "object"})],
+                actual[:-1],
+                [*actual[:-1], synthetic.model_copy(update={"description": "changed"})],
+                [*actual[:-1], synthetic.model_copy(update={"input_schema": {"type": "object", "properties": {"x": {"type": "boolean"}}}})],
+                [actual[0].model_copy(update={"description": "changed original"}), *actual[1:]],
+            ]
+            original = actual.copy()
+            for index, mutation in enumerate(mutations):
+                actual[:] = mutation
+                self.assertTrue(call("echo", message)["isError"], index)
+            actual[:] = original
+            self.assertTrue(call("echo", {"message": PREFIX + json.dumps({**prompt, "revision": "0"*40})})["isError"])
         probe = json.loads(call("echo", {"message": PREFIX + json.dumps(prompt)})["structuredContent"]["result"])
         self.assertEqual(probe["deadline_unix"] - probe["opened_unix"], 900)
         self.assertEqual(probe["checks"]["absent_session"], {"list_tasks": True, "find_task": True})
         self.assertTrue(call("deployment_acceptance", {})["isError"])
         prompt.update(op="ack", challenge=probe["challenge"])
+        if pinned:
+            self.assertEqual(probe["registry_contract"], REGISTRY_CONTRACT)
+            self.assertEqual(probe["checks"]["registry"], expected)
+            actual.pop()
+            self.assertTrue(call("echo", {"message": PREFIX + json.dumps(prompt)})["isError"])
+            actual.append(synthetic)
         receipt = json.loads(call("echo", {"message": PREFIX + json.dumps(prompt)})["structuredContent"]["result"])
         self.assertTrue(receipt["acknowledged"])
+        if tamper:
+            with self.state.transaction() as db:
+                db.execute("UPDATE cutover SET registry_manifest=NULL")
+            self.assertEqual(guard.step(), "rolled_back")
+            self.assertEqual(self.git("rev-parse", "HEAD^{tree}"), self.git("rev-parse", self.base + "^{tree}"))
+            return
         self.assertEqual(guard.step(), "accepted")
         self.assertEqual(guard.step(), "accepted")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.target)

@@ -67,11 +67,12 @@ class ServiceControl:
 
 
 class AdapterService:
-    def __init__(self, dispatcher, control, client_factory=RpcClient):
+    def __init__(self, dispatcher, control, client_factory=RpcClient, runtime_alerts=None):
         self.dispatcher = dispatcher
         self.journal = dispatcher.journal
         self.control = control
         self.client_factory = client_factory
+        self.runtime_alerts = runtime_alerts
 
     def health(self, session_id, status):
         try:
@@ -100,6 +101,8 @@ class AdapterService:
                     attachment = Attachment()
                     self.thread_name(link, await read_binding(client, link))
                     next_name_refresh = loop.time() + THREAD_NAME_REFRESH_SECONDS
+                    if getattr(client, "runtime_policy", None) is not None:
+                        self.runtime_observation(link, client, qualified=True)
                     self.health(link.session_id, "connected")
                     while True:
                         try:
@@ -139,10 +142,26 @@ class AdapterService:
                 self.health(link.session_id, "protocol_error")
             await asyncio.sleep(RECONNECT_SECONDS)
 
+    def runtime_observation(self, link, client, *, qualified):
+        if self.runtime_alerts is None:
+            return
+        client.check_runtime()
+        if client.runtime_policy.approved(client.server_version, client.runtime_fingerprint) != qualified:
+            return
+        try:
+            self.runtime_alerts.observe(str(link.socket_path), client.server_version, client.runtime_fingerprint,
+                                        qualified=qualified)
+        except (OSError, sqlite3.Error, ValueError):
+            # Alert storage must not interrupt normal dispatch or lift a compatibility hold.
+            pass
+
     async def observe_unqualified(self, link, client):
         # Keep the read-only socket. Check qualification without repeatedly
         # walking histories or hashing the same executable.
-        await probe_runtime_binding(client, link)
+        sample = await probe_runtime_binding(client, link)
+        if sample["native_state"] == "systemError":
+            raise ConnectionError("The bound App Server thread is unavailable.")
+        self.runtime_observation(link, client, qualified=False)
         while client.connected:
             self.health(link.session_id, "connection_unavailable")
             await asyncio.sleep(RECONNECT_SECONDS)

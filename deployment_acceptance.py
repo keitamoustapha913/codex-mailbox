@@ -14,8 +14,8 @@ import sqlite3
 import stat
 import time
 
-from deployment_observations import (LINKS, MARKER, OBSERVATION_MAX_AGE, expected_registry,
-                                     fresh_health, session_observations, valid_runtime)
+from deployment_observations import (LINKS, MARKER, OBSERVATION_MAX_AGE, canonical_digest, expected_registry,
+                                     fresh_health, session_observations, valid_runtime, validate_manifest)
 
 
 DEDICATED = "dedicated-v1"
@@ -85,7 +85,11 @@ class Acceptance:
         finally:
             conn.close()
 
-    def create(self, revision, cutover, family, *, allow_echo=False):
+    def create(self, revision, cutover, family, *, allow_echo=False, manifest=None):
+        if manifest is not None:
+            validate_manifest(manifest, revision)
+            if not allow_echo:
+                raise AcceptanceError()
         families = (family,) if isinstance(family, str) else tuple(family)
         if not (re.fullmatch(r"[a-f0-9]{40}", revision)
                 and re.fullmatch(r"[a-f0-9]{32}", cutover)
@@ -102,14 +106,15 @@ class Acceptance:
                 received_family TEXT, phase TEXT NOT NULL, phase_deadline REAL, wait_deadline REAL, boot TEXT, elapsed REAL,
                 recovery_running INTEGER NOT NULL DEFAULT 0, recovery_restarts INTEGER NOT NULL DEFAULT 0,
                 policy TEXT NOT NULL CHECK(policy IN ('dedicated-v1','echo-contract-v1')),
-                received_path TEXT, receipt_proof TEXT, runtime TEXT
+                received_path TEXT, receipt_proof TEXT, runtime TEXT, registry_manifest TEXT
             )""")
             db.execute("CREATE TABLE echo_probes (family TEXT PRIMARY KEY, evidence TEXT NOT NULL)")
             db.execute("""CREATE TABLE observations (family TEXT, kind TEXT, evidence TEXT NOT NULL,
                           PRIMARY KEY(family, kind))""")
-            db.execute("""INSERT INTO cutover (id, revision, cutover, family, phase, policy)
-                          VALUES (1, ?, ?, ?, 'prepared', ?)""",
-                       (revision, cutover, ":".join(sorted(families)), ECHO_REQUIRED if allow_echo is True else DEDICATED))
+            db.execute("""INSERT INTO cutover (id, revision, cutover, family, phase, policy, registry_manifest)
+                          VALUES (1, ?, ?, ?, 'prepared', ?, ?)""",
+                       (revision, cutover, ":".join(sorted(families)), ECHO_REQUIRED if allow_echo is True else DEDICATED,
+                        _json(manifest) if manifest is not None else None))
         fd = os.open(self.path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
@@ -199,9 +204,43 @@ class Acceptance:
             db.execute("INSERT OR REPLACE INTO observations VALUES (?,?,?)",
                        (family, kind, _json({"at": now, "value": value})))
 
+    def registry_observation_target(self, revision):
+        try:
+            with self.transaction() as db:
+                row = self.row(db)
+                if (row["revision"] == revision and row["phase"] in ("local_checks", "remote")
+                        and self.registry_manifest(row) is not None):
+                    return row["cutover"]
+        except FileNotFoundError:
+            pass
+        return None
+
+    def uses_release_registry(self, revision, cutover):
+        with self.transaction() as db:
+            row = self.row(db)
+            if row["revision"] != revision or row["cutover"] != cutover:
+                raise AcceptanceError()
+            return self.registry_manifest(row) is not None
+
     @staticmethod
-    def _evidence(row, family, now, observations, runtime):
-        return {
+    def registry_manifest(row):
+        raw = row["registry_manifest"] if "registry_manifest" in row.keys() else None
+        if raw is None:
+            return None
+        try:
+            if len(raw) > 8192:
+                raise ValueError()
+            manifest = validate_manifest(json.loads(raw), row["revision"])
+            if _json(manifest) != raw:
+                raise ValueError()
+            return manifest
+        except (ValueError, TypeError, RecursionError):
+            raise AcceptanceError() from None
+
+    @staticmethod
+    def _evidence(row, family, now, observations, runtime, *, live_registry=None):
+        manifest = Acceptance.registry_manifest(row)
+        proof = {
             "revision": row["revision"], "cutover": row["cutover"], "family": family,
             "opened": row["opened"], "deadline": row["deadline"], "observed": now,
             "session_id": PROBE_SESSION, "list_limit": 1, "list_count": 1,
@@ -209,6 +248,11 @@ class Acceptance:
             "registry": expected_registry(), "absent_session": {"list_tasks": True, "find_task": True},
             "runtime": runtime, "observations": observations,
         }
+        if manifest is not None:
+            if live_registry != manifest["registry"]:
+                raise AcceptanceError()
+            proof.update(registry=live_registry, manifest_sha256=canonical_digest(manifest))
+        return proof
 
     @staticmethod
     def _observations_valid(row, observations, runtime, observed, until):
@@ -239,7 +283,8 @@ class Acceptance:
             raise AcceptanceError() from None
         if (not _timestamp(observed) or not self._runtime(row, runtime)
                 or not self._observations_valid(row, observations, runtime, observed, until)
-                or match[0] != _json(self._evidence(row, family, observed, observations, runtime))):
+                or match[0] != _json(self._evidence(row, family, observed, observations, runtime,
+                                                      live_registry=proof.get("registry")))):
             raise AcceptanceError()
         return match[0]
 
@@ -266,7 +311,8 @@ class Acceptance:
             return False
         return hmac.compare_digest(row["receipt_proof"].encode(), proof.encode())
 
-    def exchange(self, revision, family, challenge=None, cutover=None, *, echo=False, probe=None, runtime=None):
+    def exchange(self, revision, family, challenge=None, cutover=None, *,
+                 echo=False, probe=None, runtime=None, live_registry=None):
         policy = ECHO_REQUIRED if echo else DEDICATED
         with self.transaction() as db:
             row = self.row(db)
@@ -277,6 +323,13 @@ class Acceptance:
             response = {"revision": row["revision"], "cutover": row["cutover"], "deadline_unix": row["deadline"]}
             evidence = None
             if echo:
+                manifest = self.registry_manifest(row)
+                expected = expected_registry() if manifest is None else manifest["registry"]
+                if manifest is not None:
+                    if live_registry != expected:
+                        raise AcceptanceError()
+                    response.update(registry_contract=manifest["contract"],
+                                    manifest_sha256=canonical_digest(manifest))
                 identity = runtime() if runtime else None
                 if not self._runtime(row, identity):
                     raise AcceptanceError()
@@ -286,7 +339,7 @@ class Acceptance:
                     if probe is None:
                         raise AcceptanceError()
                     checks = probe()
-                    if checks != {"registry": expected_registry(),
+                    if checks != {"registry": expected,
                                   "absent_session": {"list_tasks": True, "find_task": True},
                                   "list_count": 1, "find_found": False}:
                         raise AcceptanceError()
@@ -299,7 +352,8 @@ class Acceptance:
                     if (not self.window_valid(row, now) or not self._runtime(row, runtime())
                             or not self._observations_valid(row, observations, identity, now, now)):
                         raise AcceptanceError()
-                    evidence = _json(self._evidence(row, family, now, observations, identity))
+                    evidence = _json(self._evidence(row, family, now, observations, identity,
+                                                         live_registry=live_registry))
                     db.execute("INSERT OR REPLACE INTO echo_probes VALUES (?,?)", (family, evidence))
                 else:
                     evidence = self._probe_evidence(db, row, family, now)
