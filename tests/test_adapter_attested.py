@@ -84,6 +84,19 @@ class AttestedRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.args.backup_dir = self.home / "attested-backup"
         return draft
 
+    async def test_large_saved_response_uses_exact_approval_and_never_replays(self):
+        from test_adapter_large_history import pad_rollout
+
+        pad_rollout(self.server.rollout, 140 * 1024**2)
+        draft = await self.approved()
+        self.assertFalse(self.mailbox.get_report(self.task)["ready"])
+        result = await restore(self.args)
+        self.assertEqual(result["evidence_sha256"], draft["evidence_sha256"])
+        self.assertEqual(result["result"], "completed")
+        self.assertEqual(self.mailbox.get_report(self.task)["report"], self.report)
+        self.assertEqual(self.server.sent, 1)
+        self.assert_no_events()
+
     def begin_unrelated_turn(self):
         return self.server.start("synthetic-local-client")
 

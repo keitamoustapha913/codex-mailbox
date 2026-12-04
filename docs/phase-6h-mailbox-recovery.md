@@ -401,3 +401,47 @@ reviewed Phase 6H release with `git revert --no-edit "$release"`, run
 `uv sync --locked` and start and verify again. Preserve all current DBs,
 including the dedicated OAuth DB and any later reports or grants. If the
 release, workspace ownership or idle checks differ, stop for owner review.
+
+## Bounded verification of large histories
+
+Automatic publishing and both report recovery modes verify a complete
+JSONL snapshot rooted in the bound native thread. The saved source no
+longer has a fixed total file-size limit. Each attempt streams records up
+to 8 MiB each and verifies the captured prefix again in 1 MiB hash reads.
+The file identity and path are checked at the read and confirmation
+boundaries. The retained reducer state is one candidate final and its
+completion, with duplicate finals failing closed. All complete records
+in the captured snapshot must be readable. Malformed or oversized
+records never establish uniqueness.
+
+The local rollout verifier uses an eight-second cooperative wall-clock
+budget for parsing, confirmation and any retries in that invocation.
+A blocking filesystem operation can exceed the deadline before control
+returns to the verifier. Native RPC and manual recovery retain their
+existing page and overall command deadlines. The client-message scan's
+existing three-second slice budget also applies to its rollout hash
+reads. Its persisted cursor and generation format are unchanged.
+Previously inspected bytes must match before a changed generation can
+reuse a checkpoint. Historical final verification itself stores no
+checkpoint or report content. A retry or restart captures a fresh
+snapshot from byte zero. An exceptionally large or slow source can
+remain incomplete.
+
+A byte-identical complete prefix may be used for automatic capture
+when unrelated appends occurred before the confirming read. A change
+during the confirming read fails closed. A trailing partial row is
+incomplete until the writer finishes it, including after the target
+completion. The automatic worker briefly defers such a trailing partial
+before reporting a hold. Budget exhaustion or a target partial is
+recorded as incomplete and automatic attempts back off for 30 seconds in
+that worker. Existing recorded recovery reasons remain bound to prior
+evidence. Invalid history and ambiguous finals still fail separately.
+
+Publication still requires typed assistant, exact ID and text agreement,
+the current terminal turn, and the original dispatch correlation and
+credential checks. A historical report remains subject to notification
+suppression. File verification operates within the local user/OS trust
+boundary. It does not independently authenticate historical authorship
+or guarantee a race-free filesystem snapshot against a malicious local
+writer. No native client lock, source modification or resume is needed
+for inspection.

@@ -1,4 +1,4 @@
-"""Verify assistant provenance in the saved Codex 0.172.0 rollout."""
+"""Verify assistant provenance in saved Codex rollouts."""
 
 from contextlib import contextmanager
 from enum import StrEnum
@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import stat
+import time
 
 
-MAX_ROLLOUT_BYTES = 128 * 1024 * 1024
+SCAN_SECONDS = 8
+HASH_CHUNK_BYTES = 1024 * 1024
 MAX_LINE_BYTES = 8 * 1024 * 1024
 
 
@@ -18,6 +20,7 @@ class EvidenceReason(StrEnum):
     INVALID_PATH = "saved_rollout_invalid_path"
     UNSTABLE = "saved_rollout_unstable"
     INVALID = "saved_history_invalid"
+    INCOMPLETE = "saved_history_incomplete"
     COMPLETION_UNAVAILABLE = "saved_completion_unavailable"
     CORRELATION_MISMATCH = "saved_final_correlation_mismatch"
     MISSING_FINAL = "saved_final_missing_or_ambiguous"
@@ -29,6 +32,17 @@ class EvidenceError(ValueError):
     def __init__(self, message, reason=EvidenceReason.INVALID):
         super().__init__(message)
         self.reason = reason
+
+
+class PartialRecord(EvidenceError):
+    def __init__(self, after_completion):
+        super().__init__("The saved rollout ends in a partial JSONL record.", EvidenceReason.INCOMPLETE)
+        self.after_completion = after_completion
+
+
+def check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise EvidenceError("The saved rollout scan exhausted its time budget.", EvidenceReason.INCOMPLETE)
 
 
 @contextmanager
@@ -101,23 +115,29 @@ def _match_item(candidates, final_id, text):
 class _Prefix:
     """Hash only the bytes visible when this attempt opened the source."""
 
-    def __init__(self, stream, size):
+    def __init__(self, stream, size, deadline):
         self.stream = stream
         self.left = size
+        self.deadline = deadline
         self.digest = sha256()
 
     def readline(self, limit):
+        check_deadline(self.deadline)
         data = self.stream.readline(min(self.left, limit))
+        check_deadline(self.deadline)
+        if self.left and not data:
+            raise EvidenceError("The saved rollout was truncated during verification.", EvidenceReason.UNSTABLE)
         self.left -= len(data)
         self.digest.update(data)
         return data
 
 
-def _prefix_hash(stream, size):
+def _prefix_hash(stream, size, deadline=None):
     digest = sha256()
     remaining = size
     while remaining:
-        data = stream.read(min(remaining, 1024 * 1024))
+        check_deadline(deadline)
+        data = stream.read(min(remaining, HASH_CHUNK_BYTES))
         if not data:
             raise EvidenceError(
                 "The saved rollout was truncated during verification.",
@@ -125,37 +145,37 @@ def _prefix_hash(stream, size):
             )
         digest.update(data)
         remaining -= len(data)
+    check_deadline(deadline)
     return digest.digest()
 
 
 def attested_final(path, thread_id, turn, candidates, *, codex_home=None):
     """Correlate a stable saved completion without claiming historical authorship."""
+    deadline = time.monotonic() + SCAN_SECONDS
     try:
         source = _source_path(path, codex_home, turn)
         for _attempt in range(3):
             with _open_rollout(source) as stream:
                 info = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_nlink != 1 or info.st_size > MAX_ROLLOUT_BYTES):
-                    raise EvidenceError("The saved rollout identity, owner or size is unsupported.")
+                        or info.st_nlink != 1):
+                    raise EvidenceError("The saved rollout identity or owner is unsupported.")
                 if info.st_mode & 0o002:
                     raise EvidenceError("The saved rollout is other-writable.")
-                prefix = _Prefix(stream, info.st_size)
+                prefix = _Prefix(stream, info.st_size, deadline)
                 transcript = sha256()
                 failure = None
                 try:
                     final_id, text = _completed_message(prefix, thread_id, turn, transcript=transcript)
-                except EvidenceError as exc:
+                except PartialRecord as exc:
                     # Only an append completing a partial final line is retryable.
-                    if str(exc) != "The saved rollout ends in a partial JSONL record.":
-                        raise
                     failure = exc
                 with _open_rollout(source) as current:
                     current_info = os.fstat(current.fileno())
                     if (_identity(info)[:6] != _identity(current_info)[:6]
                             or current_info.st_size < info.st_size):
                         raise EvidenceError("The saved rollout was replaced or truncated.")
-                    if prefix.left or _prefix_hash(current, info.st_size) != prefix.digest.digest():
+                    if prefix.left or _prefix_hash(current, info.st_size, deadline) != prefix.digest.digest():
                         raise EvidenceError("The saved rollout prefix changed during verification.")
                     end = os.fstat(current.fileno())
                     with _open_rollout(source) as final_path:
@@ -178,13 +198,14 @@ def attested_final(path, thread_id, turn, candidates, *, codex_home=None):
                     ).encode()).hexdigest(),
                     "turn_records_sha256": transcript.hexdigest(),
                 }
-        raise EvidenceError("The saved rollout did not settle within the capture limit.")
-    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError):
+        raise EvidenceError("The saved rollout did not settle within the capture limit.", EvidenceReason.INCOMPLETE)
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError, RecursionError):
         raise EvidenceError("The saved Codex evidence is unavailable or malformed.") from None
 
 
 def saved_final(path, thread_id, turn, candidates, *, codex_home=None):
     """Require one typed assistant completion and match it to the App Server by ID."""
+    deadline = time.monotonic() + SCAN_SECONDS
     try:
         source = _source_path(path, codex_home, turn)
         with _open_rollout(source) as stream:
@@ -204,23 +225,22 @@ def saved_final(path, thread_id, turn, candidates, *, codex_home=None):
                     "The saved rollout must have exactly one link.",
                     EvidenceReason.TRUST_REJECTED,
                 )
-            if info.st_size > MAX_ROLLOUT_BYTES:
-                raise EvidenceError("The saved rollout exceeds the evidence scan limit.")
-            prefix = _Prefix(stream, info.st_size)
+            prefix = _Prefix(stream, info.st_size, deadline)
             final_id, text = _completed_message(prefix, thread_id, turn)
             after = os.fstat(stream.fileno())
             # A renamed or replaced path may leave the original open inode unchanged.
             with _open_rollout(source) as current:
                 current_info = os.fstat(current.fileno())
-                if (prefix.left or _identity(info) != _identity(after)
-                        or _identity(info) != _identity(current_info)
-                        or _prefix_hash(current, info.st_size) != prefix.digest.digest()
-                        or _identity(info) != _identity(os.fstat(current.fileno()))):
-                    raise EvidenceError(
-                        "The saved rollout changed during verification.",
-                        EvidenceReason.UNSTABLE,
-                    )
-    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError):
+                verified = (not prefix.left and _identity(info) == _identity(after) == _identity(current_info)
+                            and _prefix_hash(current, info.st_size, deadline) == prefix.digest.digest())
+                with _open_rollout(source) as bound:
+                    if not (verified and _identity(info) == _identity(os.fstat(current.fileno()))
+                            == _identity(os.fstat(bound.fileno()))):
+                        raise EvidenceError(
+                            "The saved rollout changed during verification.",
+                            EvidenceReason.UNSTABLE,
+                        )
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError, RecursionError):
         raise EvidenceError("The saved Codex evidence is unavailable or malformed.") from None
     return _match_item(candidates, final_id, text)
 
@@ -231,15 +251,14 @@ def local_final(path, thread_id, turn, candidates, *, codex_home=None):
         turn.get("completedAt") is not None and type(turn["completedAt"]) is not int
     ):
         raise EvidenceError("The exact turn is not completed.", EvidenceReason.COMPLETION_UNAVAILABLE)
+    deadline = time.monotonic() + SCAN_SECONDS
     try:
         source = _rollout_path(path, codex_home, EvidenceReason.INVALID_PATH)
         with _open_rollout(source) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise EvidenceError("The saved rollout is not a regular file.", EvidenceReason.INVALID_PATH)
-            if info.st_size > MAX_ROLLOUT_BYTES:
-                raise EvidenceError("The saved rollout exceeds the evidence scan limit.")
-            prefix = _Prefix(stream, info.st_size)
+            prefix = _Prefix(stream, info.st_size, deadline)
             final_id, text = _completed_message(prefix, thread_id, turn, local=True)
             # Verify only the bytes read at open. An unrelated append does not
             # change this snapshot, and chmod does not change response bytes.
@@ -247,15 +266,16 @@ def local_final(path, thread_id, turn, candidates, *, codex_home=None):
                 for_read = os.fstat(current.fileno())
                 if (prefix.left or for_read.st_size < info.st_size
                         or (for_read.st_dev, for_read.st_ino) != (info.st_dev, info.st_ino)
-                        or _prefix_hash(current, info.st_size) != prefix.digest.digest()):
+                        or _prefix_hash(current, info.st_size, deadline) != prefix.digest.digest()):
                     raise EvidenceError("The saved rollout prefix changed.", EvidenceReason.UNSTABLE)
                 end = os.fstat(current.fileno())
                 with _open_rollout(source) as last:
                     bound = os.fstat(last.fileno())
-                if ((bound.st_dev, bound.st_ino) != (info.st_dev, info.st_ino)
-                        or bound.st_size < info.st_size or end.st_size < for_read.st_size):
+                if _identity(for_read) != _identity(end) or _identity(end) != _identity(bound) or (
+                        _identity(bound) != _identity(os.fstat(stream.fileno()))
+                ):
                     raise EvidenceError("The saved rollout changed during verification.", EvidenceReason.UNSTABLE)
-    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError):
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError, RecursionError):
         raise EvidenceError("The saved Codex evidence is unavailable or malformed.") from None
     return _match_item(candidates, final_id, text)
 
@@ -266,16 +286,13 @@ def _completed_message(stream, thread_id, turn, *, transcript=None, local=False)
     started = False
     completion = None
     completed = False
-    assistant = []
+    assistant = None
     while line := stream.readline(MAX_LINE_BYTES + 1):
         size += len(line)
-        if len(line) > MAX_LINE_BYTES or size > MAX_ROLLOUT_BYTES:
-            raise EvidenceError("The saved rollout exceeds the evidence scan limit.")
+        if len(line) > MAX_LINE_BYTES:
+            raise EvidenceError("A saved rollout record exceeds the evidence record limit.")
         if not line.endswith(b"\n"):
-            if local and completed:
-                # An unrelated writer may still be writing the next JSONL row.
-                break
-            raise EvidenceError("The saved rollout ends in a partial JSONL record.")
+            raise PartialRecord(completed)
         row = json.loads(line)
         payload = row["payload"]
         kind = row["type"]
@@ -322,14 +339,16 @@ def _completed_message(stream, thread_id, turn, *, transcript=None, local=False)
                 )
             ):
                 raise EvidenceError("The saved assistant item is incomplete or malformed.")
-            assistant.append((payload["id"], "".join(part["text"] for part in content)))
-    if len(assistant) != 1 or not completed or not assistant[0][1]:
+            if assistant is not None:
+                raise EvidenceError("The exact turn has multiple saved assistant finals.", EvidenceReason.MISSING_FINAL)
+            assistant = (payload["id"], "".join(part["text"] for part in content))
+    if assistant is None or not completed or not assistant[1]:
         raise EvidenceError(
             "The exact turn has no unique completed assistant message.", EvidenceReason.MISSING_FINAL,
         )
-    if (not local or completion is not None) and assistant[0][1] != completion:
+    if (not local or completion is not None) and assistant[1] != completion:
         raise EvidenceError(
             "The assistant item conflicts with the saved completion.",
             EvidenceReason.CORRELATION_MISMATCH if local else EvidenceReason.MISSING_FINAL,
         )
-    return assistant[0]
+    return assistant

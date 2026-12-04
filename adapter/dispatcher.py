@@ -2,10 +2,11 @@
 
 import asyncio
 import re
+import time
 
 from mailbox_store import MailboxError
 from .history_scan import advance as scan_history, read_item
-from .provenance import EvidenceError, EvidenceReason, local_final
+from .provenance import EvidenceError, EvidenceReason, PartialRecord, local_final
 from .recovery import HistoryLimit, ObservedTask, final_items, find_user_items, queue_entries, read_turn
 from .rpc_client import RpcError
 
@@ -249,13 +250,29 @@ class Dispatcher:
         if status != "completed":
             return self.review_required(link, task, "execution_start_unconfirmed")
 
+        if time.monotonic() < observed.final_retry_at:
+            return task["status"]
         try:
             persisted = await read_turn(client, link.thread_id, turn["id"], None)
             if persisted is None:
                 return self.final_review_required(link, task, EvidenceReason.COMPLETION_UNAVAILABLE)
             finals = await final_items(client, link.thread_id, turn["id"], observed)
             item = await asyncio.to_thread(local_final, rollout, link.thread_id, persisted, finals)
+        except PartialRecord as exc:
+            now = time.monotonic()
+            if observed.partial_since is None:
+                observed.partial_since = now
+            if exc.after_completion and now - observed.partial_since < 10:
+                # The writer may finish the trailing record on the next poll.
+                # Preserve ordinary delivery for this brief incomplete capture.
+                observed.final_retry_at = now + 2
+                return task["status"]
+            observed.final_retry_at = now + 30
+            return self.final_review_required(link, task, exc.reason)
         except EvidenceError as exc:
+            if exc.reason == EvidenceReason.INCOMPLETE:
+                # Avoid repeating an exhausted full scan on each service tick.
+                observed.final_retry_at = time.monotonic() + 30
             return self.final_review_required(link, task, exc.reason)
         except HistoryLimit:
             return self.final_review_required(link, task, "history_scan_limit")

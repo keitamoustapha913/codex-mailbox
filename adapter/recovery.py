@@ -55,6 +55,8 @@ class ObservedTask:
     finals: dict[tuple[str, str], dict] = field(default_factory=dict)
     waiting: dict[str, str] = field(default_factory=dict)
     missing_since: float | None = None
+    final_retry_at: float = 0.0
+    partial_since: float | None = None
 
     def wait_for_history(self, known_dispatch):
         if not known_dispatch:

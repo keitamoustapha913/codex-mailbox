@@ -76,6 +76,20 @@ class ResumableHistoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(len(self.requests),page_count*2)
                 self.assertEqual(self.server.sent,1)
 
+    async def test_large_prefix_survives_cursor_checkpoint_and_publishes_once(self):
+        from test_adapter_large_history import pad_rollout
+
+        task, turn = await self.completed(21)
+        pad_rollout(self.server.rollout, 140 * 1024**2)
+        await self.dispatcher.cycle(self.link, self.server)
+        self.assertTrue(self.journal.history_scan(task)["cursor"])
+        self.assertFalse(self.mailbox.get_report(task)["ready"])
+        self.dispatcher = Dispatcher(self.mailbox, Journal(self.journal.path))
+        await self.finish(task)
+        self.assertEqual(self.mailbox.get_report(task)["report"], "Original synthetic final")
+        self.assertEqual(self.journal.get(task)["turn_id"], turn)
+        self.assertEqual(self.server.sent, 1)
+
     async def test_older_journal_adds_checkpoint_table_without_losing_dispatch(self):
         task, _ = await self.completed(73)
         original = self.journal.get(task)

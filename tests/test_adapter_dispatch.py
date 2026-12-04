@@ -200,8 +200,10 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
                 server.start("unrelated-interactive-turn")
                 with server.rollout.open("ab", buffering=0) as writer:
                     writer.write(b'{"type":"response_item","payload":')
-                    self.assertEqual(await self.dispatcher.cycle(link, server), "completed")
+                    self.assertNotEqual(await self.dispatcher.cycle(link, server), "completed")
+                    self.assertFalse(self.mailbox.get_report(task)["ready"])
                     writer.write(b'{"type":"message","role":"assistant"}}\n')
+                self.assertEqual(await self.dispatcher.cycle(link, server), "completed")
                 reopened = Journal(self.journal.path)
                 self.assertEqual(reopened.get(task)["state"], "completed")
                 self.assertEqual(self.mailbox.get_report(task)["report"], "Original report")
@@ -273,7 +275,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         path.chmod(0o664)
         path.write_bytes(path.read_bytes()[:-1])
         self.assertEqual(await self.dispatcher.cycle(self.link, self.server), "recovery_required")
-        self.assertEqual(self.journal.get(task)["recovery_state"], "saved_history_invalid")
+        self.assertEqual(self.journal.get(task)["recovery_state"], "saved_history_incomplete")
         self.assertFalse(self.mailbox.get_report(task)["ready"])
         with path.open("ab") as writer:
             writer.write(b"\n")

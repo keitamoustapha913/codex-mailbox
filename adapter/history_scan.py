@@ -6,9 +6,10 @@ import json
 import os
 from pathlib import Path
 import stat
+import time
 
 from .provenance import (
-    MAX_ROLLOUT_BYTES, EvidenceError, EvidenceReason, _identity, _open_rollout, _prefix_hash, _rollout_path,
+    HASH_CHUNK_BYTES, EvidenceError, EvidenceReason, check_deadline, _identity, _open_rollout, _prefix_hash, _rollout_path,
 )
 from .recovery import HistoryLimit, PAGE_LIMIT
 from .rpc_client import RpcError
@@ -29,7 +30,7 @@ class GrowingDuringRead(Exception):
     """Only uncommitted slice work must be discarded."""
 
 
-def history_fence(source, previous):
+def history_fence(source, previous, deadline):
     """Verify a stable rollout generation or a byte-identical old prefix."""
     try:
         source = _rollout_path(source, None, EvidenceReason.INVALID_PATH)
@@ -38,8 +39,8 @@ def history_fence(source, previous):
     with _open_rollout(source) as stream:
         info = os.fstat(stream.fileno())
         signature = list(_identity(info))
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ROLLOUT_BYTES:
-            raise HistoryLimit("The rollout identity or size cannot support resumable scanning.")
+        if not stat.S_ISREG(info.st_mode):
+            raise HistoryLimit("The rollout identity cannot support resumable scanning.")
         if previous and signature == previous["stat"]:
             digest = previous["sha256"]
         else:
@@ -52,7 +53,8 @@ def history_fence(source, previous):
             remaining = info.st_size
             prefix = old_size
             while remaining:
-                amount = min(1024 * 1024, remaining, prefix or remaining)
+                _fence_budget(deadline)
+                amount = min(HASH_CHUNK_BYTES, remaining, prefix or remaining)
                 block = stream.read(amount)
                 if len(block) != amount:
                     raise ChangedHistory
@@ -71,8 +73,10 @@ def history_fence(source, previous):
                 raise GrowingDuringRead
             if current != signature:
                 try:
-                    confirmed = _prefix_hash(reopened, info.st_size).hex()
-                except EvidenceError:
+                    confirmed = _prefix_hash(reopened, info.st_size, deadline).hex()
+                except EvidenceError as exc:
+                    if exc.reason == EvidenceReason.INCOMPLETE:
+                        raise TimeoutError from None
                     raise ChangedHistory from None
                 if confirmed != digest:
                     raise ChangedHistory
@@ -81,8 +85,21 @@ def history_fence(source, previous):
                     raise ChangedHistory
                 if end.st_size > info.st_size:
                     raise GrowingDuringRead
+                if list(_identity(end)) != current:
+                    raise ChangedHistory
+            with _open_rollout(source) as bound:
+                if list(_identity(os.fstat(bound.fileno()))) != current:
+                    raise ChangedHistory
+            _fence_budget(deadline)
             signature = current
         return {"stat": signature, "sha256": digest}
+
+
+def _fence_budget(deadline):
+    try:
+        check_deadline(deadline)
+    except EvidenceError:
+        raise TimeoutError from None
 
 
 def fingerprint(value):
@@ -161,6 +178,7 @@ async def advance(client, journal, dispatch, rollout, live_items):
 
     try:
         async with asyncio.timeout(SLICE_SECONDS):
+            deadline = time.monotonic() + SLICE_SECONDS
             if live and list(live) != stored.get("hint"):
                 item = await read_item(client, thread, *live)
                 if item and (item.get("type"), item.get("clientId")) == ("userMessage", task):
@@ -172,7 +190,7 @@ async def advance(client, journal, dispatch, rollout, live_items):
             source = Path(rollout) if isinstance(rollout, (str, Path)) else None
             if source is None:
                 raise HistoryLimit("No saved history path is available for resumable scanning.")
-            start = await asyncio.to_thread(history_fence, source, stored.get("fence"))
+            start = await asyncio.to_thread(history_fence, source, stored.get("fence"), deadline)
             cursor = stored.get("cursor")
             seen = set(stored.get("seen", ()))
             matches = {tuple(pair) for pair in stored.get("matches", ())}
@@ -213,7 +231,7 @@ async def advance(client, journal, dispatch, rollout, live_items):
                 boundary = [cursor, signature]
                 matches = page_matches
                 cursor = following
-            end = await asyncio.to_thread(history_fence, source, start)
+            end = await asyncio.to_thread(history_fence, source, start, deadline)
             if end["stat"][6] != start["stat"][6]:
                 # The old checkpoint still fences a prefix. Retry against the new extent.
                 raise GrowingDuringRead
