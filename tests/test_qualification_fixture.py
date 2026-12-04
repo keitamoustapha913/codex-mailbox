@@ -1,11 +1,13 @@
 """Regression cases for bounded offline native evidence."""
 
+import asyncio
+import json
 from copy import deepcopy
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
-from qualification_fixture import completed_assignments, pages
-from qualification_responder import FINAL_TEXT
+from qualification_fixture import completed_assignments, expect_delta, pages
+from qualification_responder import FINAL_TEXT, PARTIAL, OfflineResponder
 
 
 class AssignmentTests(TestCase):
@@ -51,3 +53,35 @@ class PageTests(IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await pages(client, "thread/items/list", "thread")
         self.assertEqual(client.result.await_count, 2)
+
+
+class StreamFailureTests(IsolatedAsyncioTestCase):
+    async def test_eof_fixture_sends_delta_without_terminal_events(self):
+        responder = OfflineResponder()
+        reader = asyncio.StreamReader()
+        body = b'{"model":"offline-fixture","stream":true}'
+        reader.feed_data(b"POST /v1/responses HTTP/1.1\r\nContent-Length: " +
+                         str(len(body)).encode() + b"\r\n\r\n" + body)
+        writer = AsyncMock()
+        writer.write = Mock()
+        writer.close = Mock()
+        job = asyncio.create_task(responder.accept(reader, writer))
+        (await asyncio.wait_for(responder.requests.get(), 1)).set_result(PARTIAL)
+        await asyncio.wait_for(job, 1)
+        payload = b"".join(call.args[0] for call in writer.write.call_args_list)
+        self.assertIn(b"event: response.output_text.delta", payload)
+        self.assertNotIn(b"event: response.output_item.done", payload)
+        self.assertNotIn(b"event: response.completed", payload)
+        writer.close.assert_called_once()
+
+    async def test_crash_barrier_waits_for_exact_thread_turn_and_delta(self):
+        rpc = AsyncMock()
+        def delta(thread, turn, text):
+            return json.dumps({"method": "item/agentMessage/delta",
+                               "params": {"threadId": thread, "turnId": turn, "delta": text}})
+        rpc.recv.side_effect = [delta("other", "active", FINAL_TEXT),
+                                delta("fixture", "other", FINAL_TEXT),
+                                delta("fixture", "active", "different"),
+                                delta("fixture", "active", FINAL_TEXT)]
+        await expect_delta(rpc, "fixture", "active")
+        self.assertEqual(rpc.recv.await_count, 4)

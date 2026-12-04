@@ -6,7 +6,8 @@ import json
 
 FINAL_TEXT = "Offline fixture completed."
 MAX_BODY = 128 * 1024
-MAX_REQUESTS = 8
+MAX_REQUESTS = 12
+PARTIAL = "partial"
 TOOL_NAME = "mailbox_fixture_output"
 
 
@@ -41,7 +42,9 @@ class OfflineResponder:
         sequence = self.count
         release = asyncio.get_running_loop().create_future()
         await self.requests.put(release)
-        tool_call = await release
+        mode = await release
+        held_stream = isinstance(mode, asyncio.Event)
+        tool_call = mode is True
         item = {"type": "message", "id": f"msg_fixture_{sequence}", "role": "assistant",
                 "status": "completed", "phase": "final_answer",
                 "content": [{"type": "output_text", "text": FINAL_TEXT, "annotations": []}]}
@@ -69,7 +72,12 @@ class OfflineResponder:
             ("response.completed", {"response": response}),
         ]
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+        if mode == PARTIAL or held_stream:
+            # Close after the first actual delta without item or response completion.
+            events = events[:3]
         for index, (kind, fields) in enumerate(events):
             event = json.dumps({"type": kind, "sequence_number": index, **fields})
             writer.write(f"event: {kind}\ndata: {event}\n\n".encode())
         await writer.drain()
+        if held_stream:
+            await mode.wait()

@@ -111,28 +111,54 @@ full write/recovery contract. It does not erase the positive covered
 cases. Detailed fixture findings are separate from the remote summary.
 The responder source is included in the sealed harness digest.
 
-**Eligibility stays fail-closed.** These cases do not establish outcomes
-when App Server itself dies while committing queue or history state, when
-the client disconnects before the server observes the write, during
-mid-stream provider failure, or across runtime replacement. Replay
-protection on the mailbox side is covered by separate regression tests,
-along with its synthetic ambiguous-assignment cases. Do not infer native
-behavior from those tests. A future delegated policy would need positive
-evidence for the exact trusted binary and live incarnation, an approved
-schema/contract comparison, complete native failure-and-recovery coverage
-for the supported writes, sealed and current harness evidence, and no
-unexplained drift or inconclusive result. This release reports
-`write_eligible: false` for all jobs. It has no Option B endpoints or
-delegation policy to activate. An intended ChatGPT confirmation would not
-prove independently authenticated personal consent.
+## Native process failure and executable provenance
 
-The installed package metadata is useful for inventory, but the inspected
-layout does not carry an independently verified release digest. A local
-name, location, ownership or version string cannot authorize future bytes.
-Local evidence opt-in continues to select the exact owner-reviewed image
-and existing grant family. An unknown binary that arrives while the
-owner is away can be observed remotely, but a new evidence job still
-needs local authorization of those bytes.
+A second fixture terminates the real App Server while it handles independent
+synthetic inputs. One stream closes after the first text delta without either
+completion event. A separate assigned turn receives an exact native delta
+while the provider holds the connection open. An independent observer then
+sees a pending submission while its submitter leaves the ACK unread. The
+fixture confirms a kernel SIGSTOP before sending another RPC frame, then
+SIGKILLs the stopped server without allowing it to consume that frame. A
+never-sent input is the separate definite non-submission control.
+
+The fixture restarts the same sealed binary with private state intact, checks
+the changed kernel socket peer, resumes the same thread, and re-enumerates
+complete bounded cursor chains. In the covered runs, the completed final and
+the in-flight user item survived with their original IDs. The in-flight turn
+still appeared `inProgress` without a terminal final. The independently
+observed queued write was absent from queue and user history after restart.
+The stopped and unsent controls were also absent. Only the controls are
+known not to have reached application code. A production history miss cannot
+make that distinction or authorize replay. A separate adapter regression
+checks that the durable submitting journal holds the task and later work when
+an already-observed queue entry disappears on restart.
+
+**Eligibility stays fail-closed.** The causal evidence brackets application
+observations before death and fresh state after restart. It does not identify
+the internal append, transaction commit or fsync boundary. In the covered
+fixture all three builds accepted the sampled pre-crash item and turn
+cursors and returned the same next item and turn identities. This does not
+establish cursor validity across changed history or executable replacement.
+The restarted fixture uses the same bytes and a different process incarnation.
+Same-version byte substitution and stale evidence are handled by the
+separate policy regressions. None of these cases establish native write
+compatibility of an unknown executable. The release keeps
+`write_eligible: false`, with no delegated approval endpoints or policy to
+activate. A ChatGPT confirmation would not prove independently authenticated
+personal consent.
+
+The managed installer documents archive checksum verification. The local
+managed releases inspected here retain package layout metadata without a
+verifiable signed manifest or retained digest chain that binds publisher
+to installed executable bytes. TLS, a package name and a locally computed
+fingerprint alone cannot supply that chain. Local diagnostic opt-in still
+requires exact owner-reviewed bytes and the selected existing Tools family.
+The minimal prerequisite for reviewing future-byte opt-in is an existing
+independently verifiable artifact or provenance chain that binds the
+installed executable, including the archive-to-executable step. Without
+it, continue to use local exact opt-in and independent local approval;
+passing behavioral tests does not establish source authenticity.
 
 ## Bootstrap
 

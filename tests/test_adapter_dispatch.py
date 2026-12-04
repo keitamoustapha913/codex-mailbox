@@ -377,6 +377,27 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         await restarted.cycle(self.link, self.server)
         self.assertEqual(self.mailbox.get_report(task)["report"], "Recovered")
 
+    async def test_observed_write_missing_after_daemon_loss_is_held_without_resending(self):
+        task = self.enqueue(self.link)
+        later = self.enqueue(self.link, "Later fixture input")
+        self.server.disconnect = "after_write"
+        with self.assertRaises(ConnectionError):
+            await self.dispatcher.cycle(self.link, self.server)
+        self.assertEqual(self.server.queued[0]["clientUserMessageId"], task)
+        self.assertEqual(self.journal.get(task)["state"], "submitting")
+
+        # Model the real crash fixture: the previously witnessed queue entry
+        # and ACK are unavailable after daemon restart. Absence isn't rejection.
+        self.server.queued.clear()
+        self.server.disconnect = None
+        restarted = Dispatcher(Mailbox(self.mailbox.database), Journal(self.journal.path))
+        await restarted.cycle(self.link, self.server)
+        await restarted.cycle(self.link, self.server)
+        self.assertEqual(self.mailbox.get_status(task)["status"], "recovery_required")
+        self.assertEqual(self.mailbox.get_status(later)["status"], "pending")
+        self.assertFalse(self.mailbox.get_report(task)["ready"])
+        self.assertEqual(self.server.sent, 1)
+
     async def test_unknown_dispatch_needs_review_and_blocks_next_task(self):
         first = self.enqueue(self.link)
         second = self.enqueue(self.link, "Another harmless message")

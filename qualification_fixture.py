@@ -1,12 +1,16 @@
 """Fixed test program executed only inside the qualification sandbox."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import resource
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -14,7 +18,7 @@ from uuid import uuid4
 
 if __name__ == "__main__":
     sys.path[:0] = ["/probe", "/probe/dependencies"]
-from qualification_responder import FINAL_TEXT, TOOL_NAME, OfflineResponder  # noqa: E402
+from qualification_responder import FINAL_TEXT, PARTIAL, TOOL_NAME, OfflineResponder  # noqa: E402
 from websockets.asyncio.client import unix_connect  # noqa: E402
 
 
@@ -176,8 +180,8 @@ def completed_assignments(items, turns, client_ids, anchor):
     return assignments
 
 
-async def exercises(expected, responder):
-    sock = "/work/fixture.sock"
+@asynccontextmanager
+async def fixture_daemon(sock):
     daemon = subprocess.Popen(["/probe/codex", "app-server", "--listen", "unix://" + sock],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -186,6 +190,23 @@ async def exercises(expected, responder):
             if daemon.poll() is not None or time.monotonic() >= until:
                 raise RuntimeError("fixture startup failed")
             await asyncio.sleep(.05)
+        yield daemon
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=2)
+        path = Path(sock)
+        if path.is_socket():
+            path.unlink()
+
+
+async def exercises(expected, responder):
+    sock = "/work/fixture.sock"
+    async with fixture_daemon(sock):
         client_id = uuid4().hex
         params = {"threadId": str(uuid4()), "clientUserMessageId": client_id,
                   "input": [{"type": "text", "text": "Offline synthetic fixture", "text_elements": []}]}
@@ -312,14 +333,206 @@ async def exercises(expected, responder):
             "late_duplicate_rpc_rejected": type(duplicate.get("error", {}).get("code")) is int,
             "saved_thread_resume_bound": True,
         }
-    finally:
-        if daemon.poll() is None:
-            daemon.terminate()
-            try:
-                daemon.wait(timeout=2)
-            except subprocess.TimeoutExpired:
+
+
+def peer_pid(websocket):
+    connection = websocket.transport.get_extra_info("socket")
+    return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+
+
+async def pause_daemon(daemon):
+    daemon.send_signal(signal.SIGSTOP)
+    for _ in range(100):
+        pid, status = os.waitpid(daemon.pid, os.WUNTRACED | os.WNOHANG)
+        if pid:
+            if os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP:
+                return
+            daemon.returncode = os.waitstatus_to_exitcode(status)
+            break
+        await asyncio.sleep(.01)
+    raise RuntimeError("no kernel evidence of stopped fixture daemon")
+
+
+async def turn_status(client, thread, turn):
+    for _ in range(50):
+        page = await client.result("thread/turns/list", {"threadId": thread, "limit": 16})
+        for row in page["data"]:
+            if row["id"] == turn and row["status"] in {"completed", "interrupted", "failed"}:
+                return row["status"]
+        await asyncio.sleep(.025)
+    raise RuntimeError("no terminal fixture status")
+
+
+async def expect_delta(websocket, thread, turn):
+    async def receive():
+        while True:
+            message = json.loads(await websocket.recv())
+            if message.get("method") != "item/agentMessage/delta":
+                continue
+            params = message.get("params", {})
+            if (params.get("threadId"), params.get("turnId"), params.get("delta")) == (thread, turn, FINAL_TEXT):
+                return
+
+    await asyncio.wait_for(receive(), 4)
+
+
+async def cursor_sample(client, method, thread):
+    params = {"threadId": thread, "limit": 1}
+    page = await client.result(method, params)
+    cursor = page.get("nextCursor")
+    if not isinstance(cursor, str) or not cursor or len(cursor) > 4096:
+        raise RuntimeError("no bounded fixture continuation cursor")
+    next_page = await client.result(method, {**params, "cursor": cursor})
+    if len(next_page["data"]) != 1:
+        raise RuntimeError("invalid fixture continuation response")
+    return cursor, next_page["data"][0]
+
+
+def history_identity(method, row):
+    if method == "thread/items/list":
+        return row["turnId"], row["item"]["id"]
+    return row["id"],
+
+
+async def cursor_after_restart(client, method, thread, sample):
+    cursor, original = sample
+    resumed = await client.call(method, {"threadId": thread, "limit": 1, "cursor": cursor})
+    if type(resumed.get("error", {}).get("code")) is int:
+        return "rejected"
+    rows = resumed["result"]["data"]
+    if len(rows) == 1 and history_identity(method, rows[0]) == history_identity(method, original):
+        return "same_identity"
+    return "different_or_missing"
+
+
+async def experiment_with_failure(expected, responder):
+    """Bracket daemon death with RPC observations, without claiming fsync timing."""
+    sock = "/work/restart.sock"
+    params = {"input": [{"type": "text", "text": "Offline failure fixture", "text_elements": []}]}
+    assigned, pending, stopped, unsent = (uuid4().hex for _ in range(4))
+
+    async with fixture_daemon(sock) as daemon:
+        async with unix_connect(sock, proxy=None, max_size=1024 * 1024, close_timeout=.25) as ws:
+            client = Client(ws)
+            await client.initialize(expected)
+            old_peer = peer_pid(ws)
+            if old_peer != daemon.pid:
+                raise RuntimeError("unexpected fixture peer")
+            started = await client.result("thread/start", {
+                "cwd": "/work", "model": "offline-fixture", "modelProvider": "fixture",
+                "approvalPolicy": "never", "sandbox": "read-only", "historyMode": "paginated",
+            })
+            thread = started["thread"]["id"]
+            params["threadId"] = thread
+            # This connection is closed before a queue command is ever sent.
+            # Its independently chosen ID is the known non-submission control.
+            async with unix_connect(sock, proxy=None, max_size=1024 * 1024, close_timeout=.25) as idle:
+                await Client(idle).initialize(expected)
+
+            done = (await client.result("turn/start", params))["turn"]["id"]
+            (await asyncio.wait_for(responder.requests.get(), 4)).set_result(False)
+            if await turn_status(client, thread, done) != "completed":
+                raise RuntimeError("fixture baseline did not complete")
+            partial = (await client.result("turn/start", params))["turn"]["id"]
+            (await asyncio.wait_for(responder.requests.get(), 4)).set_result(PARTIAL)
+            eof_status = await turn_status(client, thread, partial)
+            saved_before = await pages(client, "thread/items/list", thread)
+            complete_final = [row["item"]["id"] for row in saved_before if row["turnId"] == done
+                              and row["item"].get("phase") == "final_answer"
+                              and row["item"].get("text") == FINAL_TEXT]
+            partial_final = any(row["turnId"] == partial and row["item"].get("phase") == "final_answer"
+                                for row in saved_before)
+
+            # Hold the queued input after App Server has assigned a real turn and
+            # reached the provider, before a response can complete its history.
+            await client.result("thread/queue/add", {**params, "clientUserMessageId": assigned})
+            held = await asyncio.wait_for(responder.requests.get(), 4)
+            before = await pages(client, "thread/items/list", thread)
+            bound, = [(row["turnId"], row["item"]["id"]) for row in before
+                      if row["item"]["type"] == "userMessage" and row["item"].get("clientId") == assigned]
+            finish_stream = asyncio.Event()
+            held.set_result(finish_stream)
+            await expect_delta(ws, thread, bound[0])
+            methods = ("thread/items/list", "thread/turns/list")
+            cursors = [await cursor_sample(client, method, thread) for method in methods]
+            async with unix_connect(sock, proxy=None, max_size=1024 * 1024, close_timeout=.25) as submitter:
+                await Client(submitter).initialize(expected)
+                await submitter.send(json.dumps(dict(id=80, method="thread/queue/add",
+                                        params={**params, "clientUserMessageId": pending})))
+                for _ in range(25):
+                    queue = await client.result("thread/queue/list", {"threadId": thread, "limit": 16})
+                    entries = [entry["id"] for entry in queue["data"]
+                               if entry.get("clientUserMessageId") == pending]
+                    if entries:
+                        break
+                    await asyncio.sleep(.025)
+                pending_queue, = entries
+
+                # Confirm that the kernel stopped the daemon before transmitting
+                # a separate request. A socket write here is not an RPC ACK.
+                await pause_daemon(daemon)
+                await submitter.send(json.dumps(dict(id=81, method="thread/queue/add",
+                                        params={**params, "clientUserMessageId": stopped})))
                 daemon.kill()
-                daemon.wait(timeout=2)
+                if daemon.wait(timeout=2) != -signal.SIGKILL:
+                    raise RuntimeError("fixture process did not die from SIGKILL")
+                await asyncio.wait_for(submitter.wait_closed(), 2)
+                finish_stream.set()
+
+    async with fixture_daemon(sock) as daemon:
+        async with unix_connect(sock, proxy=None, max_size=1024 * 1024, close_timeout=.25) as ws:
+            client = Client(ws)
+            await client.initialize(expected)
+            new_peer = peer_pid(ws)
+            if new_peer != daemon.pid or old_peer == new_peer:
+                raise RuntimeError("fixture peer was not replaced")
+            resumed = await client.result("thread/resume", {"threadId": thread, "excludeTurns": True})
+            if resumed["thread"]["id"] != thread:
+                raise RuntimeError("wrong fixture thread after daemon death")
+            items = await pages(client, "thread/items/list", thread)
+            turns = await pages(client, "thread/turns/list", thread)
+            cursor_outcomes = [await cursor_after_restart(client, method, thread, sample)
+                               for method, sample in zip(methods, cursors)]
+            queue = await client.result("thread/queue/list", {"threadId": thread, "limit": 16})
+            statuses = {row["id"]: row["status"] for row in turns}
+            by_id = {}
+            for row in items:
+                item = row["item"]
+                if item["type"] == "userMessage" and item.get("clientId"):
+                    by_id.setdefault(item["clientId"], []).append((row["turnId"], item["id"]))
+            waiting = {}
+            for row in queue["data"]:
+                waiting.setdefault(row["clientUserMessageId"], []).append(row["id"])
+            original = by_id.get(assigned, [])
+            witnessed = waiting.get(pending, [])
+            pending_items = by_id.get(pending, [])
+            if (len(original) > 1 or len(witnessed) > 1 or len(pending_items) > 1
+                    or (witnessed and witnessed != [pending_queue]) or (witnessed and pending_items)):
+                raise RuntimeError("conflicting recovered fixture identities")
+            finals_after = [row["item"]["id"] for row in items if row["turnId"] == done
+                            and row["item"].get("phase") == "final_answer"
+                            and row["item"].get("text") == FINAL_TEXT]
+            crashed_final = any(row["turnId"] == bound[0] and row["item"]["type"] == "agentMessage"
+                                and row["item"].get("phase") == "final_answer" for row in items)
+            terminal_bound = statuses.get(bound[0], "not_observed")
+            if terminal_bound not in {"not_observed", "completed", "interrupted", "failed", "inProgress"}:
+                raise RuntimeError("unknown fixture turn state")
+            return {
+                "partial_stream_terminal": eof_status,
+                "partial_stream_final_visible": partial_final,
+                "post_kill_completed_final_exact": len(complete_final) == 1 and complete_final == finals_after
+                and statuses.get(done) == "completed",
+                "post_kill_assigned_user_exact": original == [bound],
+                "post_kill_assigned_final_visible": crashed_final,
+                "native_delta_received_before_kill": True,
+                "post_kill_assigned_turn_state": terminal_bound,
+                "post_kill_unread_ack": "queue" if witnessed else "user_item" if pending_items else "not_observed",
+                "post_kill_stopped_write_absent": stopped not in by_id and stopped not in waiting,
+                "never_sent_control_absent": unsent not in by_id and unsent not in waiting,
+                "peer_replaced_after_sigkill": True,
+                "pre_kill_item_cursor": cursor_outcomes[0],
+                "pre_kill_turn_cursor": cursor_outcomes[1],
+            }
 
 
 async def run_model_fixture(version, home):
@@ -331,7 +544,12 @@ async def run_model_fixture(version, home):
             f'base_url="http://127.0.0.1:{port}/v1"\n'
             'wire_api="responses"\nsupports_websockets=false\nrequest_max_retries=0\nstream_max_retries=0\n'
         )
-        return await exercises(version, responder)
+        native, checks = await exercises(version, responder)
+        failure = await experiment_with_failure(version, responder)
+        if failure["partial_stream_terminal"] == "failed":
+            native["observed_turn_states"].append("failed")
+        checks.update(failure)
+        return native, checks
 
 
 def main():
